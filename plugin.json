@@ -1,7 +1,7 @@
 {
   "name": "agy-supplier-models",
   "displayName": "Sağlayıcı Modelleri (Doğrudan)",
-  "version": "1.6.9",
+  "version": "1.6.10",
   "description": "Powertools içindeki özel sağlayıcı modellerini (OmniRouter, OpenAI, Anthropic, Gemini vb.) doğrudan Antigravity sohbet model seçicisine ekler; hibrit çoklu model inceleme ve alt ajan delegasyonu sunar.",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },

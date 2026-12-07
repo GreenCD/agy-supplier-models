@@ -148,6 +148,57 @@ function isToolsUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:tool|function|function_declarations|tool_choice)|not\s+support(?:ed)?[\s\S]*tool|unsupported[\s\S]*tool/i.test(String(errText || ''))
 }
 
+export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
+  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
+  if (JSON.stringify(protocolMessages).length <= maxTotalChars) return 0
+  const slots = []
+  for (let i = 0; i < protocolMessages.length; i++) {
+    const msg = protocolMessages[i]
+    if (!msg) continue
+    if (protocol === 'openai' && msg.role === 'tool' && typeof msg.content === 'string') {
+      slots.push({ kind: 'openai', msg })
+    } else if (protocol === 'openai-responses' && msg.type === 'function_call_output' && typeof msg.output === 'string') {
+      slots.push({ kind: 'responses', msg })
+    } else if (protocol === 'anthropic' && msg.role === 'user' && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === 'tool_result' && typeof block.content === 'string') slots.push({ kind: 'anthropic', block })
+      }
+    } else if (protocol === 'gemini' && msg.role === 'user' && Array.isArray(msg.parts)) {
+      for (const part of msg.parts) {
+        if (part?.functionResponse?.response && typeof part.functionResponse.response.output === 'string') {
+          slots.push({ kind: 'gemini', part })
+        }
+      }
+    }
+  }
+  const cutoff = Math.max(0, slots.length - keepRecent)
+  let compacted = 0
+  for (let i = 0; i < cutoff; i++) {
+    const s = slots[i]
+    const trim = txt => {
+      if (txt.length <= maxStaleChars) return txt
+      compacted++
+      const head = txt.slice(0, 260).replace(/\s+/g, ' ')
+      return `[Önceki araç çıktısı bağlam için kısaltıldı (${txt.length} krk): ${head} … — gerekirse aracı tekrar çağırabilirsiniz]`
+    }
+    if (s.kind === 'openai') s.msg.content = trim(s.msg.content)
+    else if (s.kind === 'responses') s.msg.output = trim(s.msg.output)
+    else if (s.kind === 'anthropic') s.block.content = trim(s.block.content)
+    else if (s.kind === 'gemini') s.part.functionResponse.response.output = trim(s.part.functionResponse.response.output)
+  }
+  return compacted
+}
+
+function appendContinuationUserMessage(protocol, protocolMessages, assistantText, followUpText) {
+  if (protocol === 'gemini') {
+    if (assistantText) protocolMessages.push({ role: 'model', parts: [{ text: assistantText }] })
+    protocolMessages.push({ role: 'user', parts: [{ text: followUpText }] })
+    return
+  }
+  if (assistantText) protocolMessages.push({ role: 'assistant', content: assistantText })
+  protocolMessages.push({ role: 'user', content: followUpText })
+}
+
 function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (agentsRules) {
@@ -474,8 +525,12 @@ export function createSupplierInjector({
         )
         const streamIdleMs = Math.min(180_000, chatTimeoutMs)
         let endedOnTools = false
+        let emptyRetries = 0
+        let lengthRetries = 0
+        let systemOverride = systemPrompt
 
         for (let turn = 1; turn <= maxToolTurns; turn++) {
+          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
           const turnHadAnswerBefore = answer.length > 0
           const onTurnDelta = d => {
@@ -491,7 +546,7 @@ export function createSupplierInjector({
             res = await streamTurnWithTools({
               ref: provider,
               messages: protocolMessages,
-              system: systemPrompt,
+              system: systemOverride,
               reasoning: String(payload.reasoning || '').slice(0, 16),
               tools: executor.definitions,
               idleTimeoutMs: streamIdleMs,
@@ -500,6 +555,7 @@ export function createSupplierInjector({
               onDelta: onTurnDelta,
               onReasoning: pushReasoning,
             })
+            systemOverride = systemPrompt
           } catch (err) {
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               await streamCompletion({
@@ -519,9 +575,29 @@ export function createSupplierInjector({
           }
 
           if (!res.toolCalls?.length) {
+            const hasTurnText = Boolean(String(res.text || '').trim())
+            if (!hasTurnText && !controller.signal.aborted) {
+              if (emptyRetries < 1 && turn < maxToolTurns) {
+                emptyRetries += 1
+                systemOverride = `${systemPrompt}\n\n[Sistem Notu] Önceki adımda model yanıt veya araç çağrısı üretmeden durdu; kaldığın yerden devam et.`
+                continue
+              }
+              if (!answer.trim()) {
+                throw new Error('Sağlayıcı modeli geçerli bir yanıt veya araç çağrısı üretmeden akışı sonlandırdı (üst akış duraksaması veya zaman aşımı).')
+              }
+              pushDelta('\n\n> [Uyarı: Sağlayıcı sonraki adımda boş yanıt döndürdü; farklı bir model seçip "Yeniden Dene" ile devam edebilirsiniz.]')
+              endedOnTools = false
+              break
+            }
+            if ((res.finishReason === 'length' || res.finishReason === 'max_tokens' || res.finishReason === 'MAX_TOKENS') && lengthRetries < 2 && turn < maxToolTurns) {
+              lengthRetries += 1
+              appendContinuationUserMessage(provider.protocol, protocolMessages, res.text || '', 'Yanıt çıktı sınırında kesildi; kaldığın yerden devam et ve kalan dosya veya adımları tamamla.')
+              continue
+            }
             endedOnTools = false
             break
           }
+          emptyRetries = 0
           endedOnTools = true
 
           const toolResults = []

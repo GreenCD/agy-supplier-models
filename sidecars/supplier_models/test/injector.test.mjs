@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { createSupplierInjector } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector } from '../injector.mjs'
 import { SIDE_PANEL_HTML } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -128,6 +128,24 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           }
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           res.write('data: {"choices":[{"delta":{"content":"Fallback without tools OK"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'empty-drop-once') {
+          const sysMsg = parsed.messages.find(m => m.role === 'system')?.content || ''
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!sysMsg.includes('Önceki adımda model yanıt veya araç çağrısı üretmeden durdu')) {
+            res.write('data: {"choices":[{"delta":{"reasoning_content":"stale think"}}]}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          res.write('data: {"choices":[{"delta":{"content":"Recovered after empty drop"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'empty-drop-always') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"reasoning_content":"stuck"}}]}\n\n')
           res.end('data: [DONE]\n\n')
           return
         }
@@ -555,5 +573,59 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       }),
       path.join('/mnt/c/Users', 'aliceWin', 'AppData', 'Roaming', 'Antigravity', 'DevToolsActivePort'),
     )
+  })
+
+  it('retries once on empty stream drop, fails loudly if repeated, and compacts stale large tool outputs', async () => {
+    // 1. Auto-recovers when upstream drops once with reasoning-only empty text
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_drop_once',
+          conversationId: 'convDrop',
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'empty-drop-once' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 160))
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('Recovered after empty drop')))
+
+    // 2. Reports explicit error instead of silent 0-char completion if upstream keeps dropping empty
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_drop_always',
+          conversationId: 'convDrop',
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'empty-drop-always' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 160))
+    assert.ok(evalLog.some(x => x.kind === 'error' && x.expr.includes('akışı sonlandırdı')))
+
+    // 3. Compacts old huge tool outputs while keeping recent ones verbatim
+    const msgs = [
+      { role: 'user', content: 'go' },
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        role: 'tool',
+        tool_call_id: `tc_${idx}`,
+        content: `FILE_${idx}_CONTENT_` + 'x'.repeat(2000),
+      })),
+    ]
+    const count = compactProtocolToolOutputs('openai', msgs, { maxTotalChars: 5000, keepRecent: 3, maxStaleChars: 400 })
+    assert.equal(count, 5)
+    assert.match(msgs[1].content, /kısaltıldı/)
+    assert.equal(msgs.at(-1).content.startsWith('FILE_7_CONTENT_'), true)
   })
 })
