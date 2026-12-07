@@ -210,9 +210,12 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
         },
       )
       if (allowCommands) {
+        const shellDesc = process.platform === 'win32'
+          ? 'Run a command on Windows (cwd = workspace root). Runs via cmd.exe by default (dir, type, where, echo, git, node, python, npm) or automatically via powershell.exe when PowerShell cmdlets ($env:, Get-ChildItem, Get-Content, etc.) are detected. Do NOT use bash commands like ls, pwd, cat, grep, or rm -rf.'
+          : `Run a POSIX /bin/sh shell command on ${process.platform} (cwd = workspace root).`
         defs.push({
           name: 'run_command',
-          description: 'Run a shell command with cwd set to the workspace root.',
+          description: shellDesc,
           parameters: {
             type: 'object',
             properties: {
@@ -326,23 +329,23 @@ export function createToolExecutor({
   async function execute(name, args = {}) {
     try {
       if (name === 'web_search') {
-        if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
+        if (!canWeb) return { ok: false, output: 'Permission denied: İnternet araçları devre dışı.', summary: 'İzin reddedildi' }
         const res = await webSearch({ query: args.query, maxResults: args.maxResults, fetchFn })
         const lines = res.results.map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}${r.snippet ? `\n   ${r.snippet}` : ''}`).join('\n\n')
         return {
           ok: true,
           output: `Search results via ${res.source} for "${res.query}":\n\n${lines}`,
-          summary: `${res.results.length} 条结果 (${res.source})`,
+          summary: `${res.results.length} sonuç (${res.source})`,
         }
       }
 
       if (name === 'web_fetch') {
-        if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
+        if (!canWeb) return { ok: false, output: 'Permission denied: İnternet araçları devre dışı.', summary: 'İzin reddedildi' }
         const res = await webFetch({ url: args.url, maxChars: args.maxChars, fetchFn })
         return {
           ok: true,
           output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}):\n\n${res.text}`,
-          summary: `${res.status} (${res.text.length}字)`,
+          summary: `${res.status} (${res.text.length} krk)`,
         }
       }
 
@@ -371,12 +374,12 @@ export function createToolExecutor({
         }
         walk(absPath, '', 1)
         const header = `Directory ${relPath} (${lines.length} entries):`
-        return { ok: true, output: `${header}\n${lines.join('\n')}`, summary: `${relPath} (${lines.length}项)` }
+        return { ok: true, output: `${header}\n${lines.join('\n')}`, summary: `${relPath} (${lines.length} öğe)` }
       }
 
       if (name === 'find_files') {
         const pattern = String(args.pattern || '').trim()
-        if (!pattern) return { ok: false, output: 'Error: pattern 不能为空', summary: '空模式' }
+        if (!pattern) return { ok: false, output: 'Error: pattern boş olamaz', summary: 'Boş desen' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
         const maxResults = clamp(args.maxResults, 1, 200, 60)
         const globRe = globToRegex(pattern)
@@ -402,13 +405,13 @@ export function createToolExecutor({
         return {
           ok: true,
           output: hits.length ? hits.join('\n') : `No files matched "${pattern}".`,
-          summary: `${hits.length} 个文件`,
+          summary: `${hits.length} dosya`,
         }
       }
 
       if (name === 'search_files') {
         const query = String(args.query || '')
-        if (!query) return { ok: false, output: 'Error: query 不能为空', summary: '空查询' }
+        if (!query) return { ok: false, output: 'Error: query boş olamaz', summary: 'Boş sorgu' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
         const maxResults = clamp(args.maxResults, 1, 200, 50)
         const regex = args.isRegex ? new RegExp(query) : null
@@ -449,18 +452,18 @@ export function createToolExecutor({
         return {
           ok: true,
           output: matches.length ? matches.join('\n') : 'No matches found.',
-          summary: `${matches.length} 处匹配`,
+          summary: `${matches.length} eşleşme`,
         }
       }
 
       if (name === 'read_file') {
-        if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
+        if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path)
         if (!existsSync(absPath)) {
-          return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: '文件不存在' }
+          return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: 'Dosya yok' }
         }
         const st = statSync(absPath)
-        if (!st.isFile()) return { ok: false, output: `Error: ${relPath} 是目录而非文件，请改用 list_dir`, summary: '非文件' }
+        if (!st.isFile()) return { ok: false, output: `Error: ${relPath} bir klasördür; dosya yerine list_dir kullanın.`, summary: 'Dosya değil' }
         const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
         const start = clamp(args.startLine, 1, Math.max(1, lines.length), 1)
         const end = clamp(args.endLine, start, lines.length, Math.min(lines.length, start + 199))
@@ -478,64 +481,64 @@ export function createToolExecutor({
 
       if (name === 'write_file') {
         if (normalizedMode !== 'workspace_write') {
-          return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止写入文件。', summary: '权限拒绝' }
+          return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya yazılamaz.', summary: 'İzin reddedildi' }
         }
-        if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
+        if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path)
         captureSnapshot(absPath, relPath)
         const content = String(args.content ?? '')
         mkdirSync(path.dirname(absPath), { recursive: true })
         writeFileSync(absPath, content, 'utf8')
         filesModified.add(relPath)
-        return { ok: true, output: `Wrote ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes).`, summary: `写入 ${relPath}` }
+        return { ok: true, output: `Wrote ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes).`, summary: `yazıldı: ${relPath}` }
       }
 
       if (name === 'edit_file') {
         if (normalizedMode !== 'workspace_write') {
-          return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止编辑文件。', summary: '权限拒绝' }
+          return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya düzenlenemez.', summary: 'İzin reddedildi' }
         }
-        if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
+        if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path)
         const target = String(args.target ?? '')
         const replacement = String(args.replacement ?? '')
-        if (!target) return { ok: false, output: 'Error: target 不能为空', summary: '空目标' }
+        if (!target) return { ok: false, output: 'Error: target boş olamaz', summary: 'Boş hedef' }
         captureSnapshot(absPath, relPath)
         const raw = readFileSync(absPath, 'utf8')
         const count = raw.split(target).length - 1
-        if (count === 0) return { ok: false, output: `Error: target 未在 ${relPath} 中找到`, summary: '未找到目标' }
+        if (count === 0) return { ok: false, output: `Error: target ${relPath} içinde bulunamadı`, summary: 'Hedef bulunamadı' }
         if (count > 1 && !args.replaceAll) {
-          return { ok: false, output: `Error: target 在 ${relPath} 中出现 ${count} 次，请提供更精确上下文或传 replaceAll: true`, summary: `匹配过多(${count})` }
+          return { ok: false, output: `Error: target ${relPath} içinde ${count} kez geçiyor; daha belirgin bağlam verin veya replaceAll: true gönderin`, summary: `Çoklu eşleşme (${count})` }
         }
         const updated = args.replaceAll ? raw.split(target).join(replacement) : raw.replace(target, replacement)
         writeFileSync(absPath, updated, 'utf8')
         filesModified.add(relPath)
-        return { ok: true, output: `Edited ${relPath} (${args.replaceAll ? count : 1} replacement).`, summary: `编辑 ${relPath}` }
+        return { ok: true, output: `Edited ${relPath} (${args.replaceAll ? count : 1} replacement).`, summary: `düzenlendi: ${relPath}` }
       }
 
       if (name === 'delete_file') {
         if (normalizedMode !== 'workspace_write') {
-          return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止删除文件。', summary: '权限拒绝' }
+          return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya silinemez.', summary: 'İzin reddedildi' }
         }
-        if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
+        if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveSafePath(rootReal, args.path)
         if (!existsSync(absPath) || !statSync(absPath).isFile()) {
-          return { ok: false, output: `Error: 文件不存在或不是文件: ${relPath}`, summary: '未找到文件' }
+          return { ok: false, output: `Error: Dosya bulunamadı veya klasör: ${relPath}`, summary: 'Dosya yok' }
         }
         captureSnapshot(absPath, relPath)
         unlinkSync(absPath)
         filesModified.add(relPath)
-        return { ok: true, output: `Deleted ${relPath}.`, summary: `删除 ${relPath}` }
+        return { ok: true, output: `Deleted ${relPath}.`, summary: `silindi: ${relPath}` }
       }
 
       if (name === 'run_command') {
         if (!canCmd) {
-          return { ok: false, output: 'Permission denied: 未启用 allowCommands 或处于 read_only 模式，禁止执行命令。', summary: '权限拒绝' }
+          return { ok: false, output: 'Permission denied: allowCommands kapalı veya read_only modundasınız.', summary: 'İzin reddedildi' }
         }
         const command = String(args.command || '').trim()
         const policy = checkCommandPolicy(command)
         if (!policy.allowed) {
           appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: false, reason: policy.reason }, auditLog)
-          return { ok: false, output: `Command blocked by safety policy: ${policy.reason}`, summary: '安全策略拦截' }
+          return { ok: false, output: `Command blocked by safety policy: ${policy.reason}`, summary: 'Güvenlik engeli' }
         }
         const timeout = clamp(args.timeoutMs, 5000, 120_000, 30_000)
         const startedAt = Date.now()
@@ -549,9 +552,9 @@ export function createToolExecutor({
         return { ok: res.code === 0, output: combined, summary: `exit=${res.code}` }
       }
 
-      return { ok: false, output: `Unknown tool: ${name}`, summary: '未知工具' }
+      return { ok: false, output: `Unknown tool: ${name}`, summary: 'Bilinmeyen araç' }
     } catch (error) {
-      return { ok: false, output: redact(`Tool error (${name}): ${error?.message || error}`), summary: '执行失败' }
+      return { ok: false, output: redact(`Tool error (${name}): ${error?.message || error}`), summary: 'Çalıştırma hatası' }
     }
   }
 

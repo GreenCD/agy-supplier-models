@@ -138,6 +138,10 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb }
   if (hasWorkspace) {
     lines.push(`You are a specialized third-party subagent collaborating with Antigravity inside workspace: ${cwd}.`)
     if (mode === 'workspace_write') {
+      const osHint = process.platform === 'win32'
+        ? `Host OS: Windows (${process.arch}). For run_command use cmd.exe or PowerShell syntax (never bash ls/pwd/cat).`
+        : `Host OS: ${process.platform} (${process.arch}).`
+      lines.push(osHint)
       lines.push(allowCommands
         ? 'You may read, find/search, write/edit/delete workspace files, and run commands inside the workspace.'
         : 'You may read, find/search, and write/edit/delete workspace files, but command execution is disabled.')

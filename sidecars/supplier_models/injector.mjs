@@ -153,6 +153,10 @@ function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
   if (agentsRules) {
     parts.push(`[Kurallar / AGENTS.md]\n${agentsRules}`)
   }
+  const osHint = process.platform === 'win32'
+    ? `Host OS: Windows (${process.arch}). For run_command use Windows cmd.exe or PowerShell syntax; never use bash commands like ls, pwd, cat, or grep.`
+    : `Host OS: ${process.platform} (${process.arch}).`
+  parts.push(osHint)
   if (executor.allowWeb) {
     parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
   }

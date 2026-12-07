@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = '1.6.7'
+  const VERSION = '1.6.8'
   if (globalThis.__agySupplier?.version === VERSION) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
