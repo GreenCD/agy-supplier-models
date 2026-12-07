@@ -246,6 +246,19 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.equal(noWs.ok, false)
     assert.match(noWs.output, /yerel çalışma alanı/)
 
+    // Outside-workspace opt-in enables tools without open folder while still protecting sensitive configs
+    const extFile = path.join(tmp, 'outside-note.txt')
+    fs.writeFileSync(extFile, 'OUTSIDE_OK')
+    const outsideExec = createToolExecutor({ cwd: '', mode: 'workspace_write', allowCommands: true, allowWeb: true, allowOutsideWorkspace: true, auditLog: audit })
+    assert.ok(outsideExec.definitions.some(d => d.name === 'read_file'))
+    assert.ok(outsideExec.definitions.some(d => d.name === 'run_command'))
+    const outsideRead = await outsideExec.execute('read_file', { path: extFile })
+    assert.equal(outsideRead.ok, true)
+    assert.match(outsideRead.output, /OUTSIDE_OK/)
+    const sensRead = await outsideExec.execute('read_file', { path: path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json') })
+    assert.equal(sensRead.ok, false)
+    assert.match(sensRead.output, /Güvenlik politikası/)
+
     const scrubbed = buildSafeEnv({ PATH: '/bin', OPENAI_API_KEY: 'sk-123', ANTIGRAVITY_CSRF_TOKEN: 'tok', MY_VAR: 'keep' })
     assert.equal(scrubbed.MY_VAR, 'keep')
     assert.equal('OPENAI_API_KEY' in scrubbed, false)

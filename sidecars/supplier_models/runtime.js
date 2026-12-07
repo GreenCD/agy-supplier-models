@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = '1.6.8'
+  const VERSION = '1.6.9'
   if (globalThis.__agySupplier?.version === VERSION) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -30,6 +30,7 @@
     stopTimers: new Map(),
     watchdogs: new Map(),
     diskSyncTimers: new Map(),
+    landingWorkspaces: new Map(),
     hydratedConvs: new Set(),
     observers: [],
     timer: null,
@@ -89,15 +90,60 @@
     }
     return null
   }
-  function detectWorkspaceUri(convId) {
+  function normalizeFileUri(uri) {
+    const raw = String(uri || '').trim()
+    if (!raw) return ''
+    return raw.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+  }
+  function findReduxStore() {
     for (const anchor of candidateAnchors()) {
       const store = fiberValue(anchor, value => typeof value?.store?.getState === 'function')?.store
-      if (!store) continue
+      if (store) return store
+    }
+    return null
+  }
+  function detectSelectedLandingProject() {
+    const store = findReduxStore()
+    let projectId = ''
+    try {
+      const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search || '').get('project') : ''
+      if (urlProject && urlProject !== 'outside-of-project') projectId = urlProject
+    } catch {}
+    let folderUris = []
+    if (store) {
       try {
-        const summaries = store.getState()?.trajectorySummaries?.summaries
+        const s = store.getState?.()
+        if (!projectId) {
+          const sel = s?.newConvoResourceSelector
+          if (sel && !sel.isMagicWorkspaceSelected) {
+            const candidate = sel.lastLocalSelection?.kind === 'project' ? sel.lastLocalSelection.id : sel.lastSelectedProjectId
+            if (candidate && candidate !== 'outside-of-project') projectId = String(candidate)
+          }
+        }
+        if (projectId) {
+          const projects = Array.isArray(s?.sidebarProjects?.projects) ? s.sidebarProjects.projects : []
+          const match = projects.find(p => p?.id === projectId)
+          if (Array.isArray(match?.folderUris)) {
+            folderUris = match.folderUris.map(normalizeFileUri).filter(u => u.startsWith('file://'))
+          }
+        }
+      } catch {}
+    }
+    return { projectId, workspaceUris: folderUris }
+  }
+  function detectWorkspaceUri(convId) {
+    if (convId && state.landingWorkspaces.has(convId)) {
+      return state.landingWorkspaces.get(convId)
+    }
+    const store = findReduxStore()
+    if (store) {
+      try {
+        const s = store.getState?.()
+        const summaries = s?.trajectorySummaries?.summaries
         const summary = convId ? summaries?.[convId] : null
         const meta = summary?.trajectoryMetadata || summary || {}
         const ws = Array.isArray(meta.workspaces) ? meta.workspaces[0] : null
+        const newConvoWs = convId ? s?.newConvoWorkspace?.workspaceUrisByCascadeId?.[convId]?.[0] : ''
         const candidates = [
           ws?.workspaceFolderAbsoluteUri,
           ws?.gitRootAbsoluteUri,
@@ -106,12 +152,20 @@
           meta.cwdUri,
           meta.workingDirectoryUri,
           summary?.workspaceFolderAbsoluteUri,
+          newConvoWs,
         ]
         for (const item of candidates) {
-          if (typeof item === 'string' && item.trim().startsWith('file://')) return item.trim()
+          if (typeof item === 'string' && item.trim().startsWith('file://')) return normalizeFileUri(item)
         }
       } catch {}
     }
+    try {
+      const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search || '').get('project') : ''
+      if ((urlProject && urlProject !== 'outside-of-project') || !hasConversationView()) {
+        const picked = detectSelectedLandingProject()
+        if (picked.workspaceUris.length) return picked.workspaceUris[0]
+      }
+    } catch {}
     return ''
   }
   function canCreateConversation() {
@@ -239,12 +293,27 @@
     const router = nativeRouter()
     if (!service?.startCascade || !router?.navigate) throw new Error('Bu sayfada otomatik oturum oluşturulamıyor')
     const id = crypto.randomUUID()
+    const { projectId, workspaceUris } = detectSelectedLandingProject()
+    if (workspaceUris.length) state.landingWorkspaces.set(id, workspaceUris[0])
     if (selectionRef) {
       try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
       syncSelectionToBridge(id, selectionRef)
     }
-    await service.startCascade({ cascadeId: id, trajectoryType: 2, source: 1 })
-    await router.navigate({ to: `/c/${id}` })
+    await service.startCascade({
+      cascadeId: id,
+      trajectoryType: 2,
+      source: 1,
+      ...(workspaceUris.length ? { workspaceUris } : {}),
+    })
+    if (projectId) {
+      try {
+        await router.navigate({ to: `/c/${id}`, search: prev => ({ ...(prev || {}), project: projectId }) })
+      } catch {
+        await router.navigate({ to: `/c/${id}` })
+      }
+    } else {
+      await router.navigate({ to: `/c/${id}` })
+    }
     for (let i = 0; i < 60; i++) {
       if (hasConversationView()) {
         await new Promise(resolve => setTimeout(resolve, 250))
@@ -1460,12 +1529,83 @@
     if (wasNearBottom) scrollConversationToBottom()
   }
 
-  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false } = {}) {
+  function fileUriToLocalPath(uri) {
+    try {
+      const normalized = normalizeFileUri(uri)
+      if (!normalized.startsWith('file://')) return normalized
+      let p = decodeURIComponent(new URL(normalized).pathname || '')
+      if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1).replace(/\//g, '\\')
+      return p
+    } catch {
+      return uri
+    }
+  }
+  function decodeMentionTarget(rawB64) {
+    if (!rawB64 || typeof atob !== 'function') return ''
+    try {
+      const bin = atob(String(rawB64))
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const text = typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: false }).decode(bytes) : bin
+      const fileMatch = text.match(/file:\/\/\/[^\x00-\x1f\x7f"'<>\\]+/i)
+      if (fileMatch) return fileUriToLocalPath(fileMatch[0])
+      const urlMatch = text.match(/https?:\/\/[^\x00-\x1f\x7f"'<>\\]+/i)
+      if (urlMatch) return urlMatch[0]
+    } catch {}
+    return ''
+  }
+  function extractMentionRefs(editor) {
+    const refs = []
+    const seen = new Set()
+    const addRef = (label, target) => {
+      const cleanLabel = String(label || '').trim()
+      const cleanTarget = String(target || '').trim()
+      if (!cleanTarget && !cleanLabel) return
+      const key = `${cleanLabel}|${cleanTarget}`
+      if (seen.has(key)) return
+      seen.add(key)
+      refs.push({ label: cleanLabel, path: cleanTarget })
+    }
+    try {
+      const lex = editor?.__lexicalEditor
+      const json = lex?.getEditorState?.()?.toJSON?.()
+      if (json?.root) {
+        const stack = [json.root]
+        let steps = 0
+        while (stack.length && steps < 1000) {
+          steps++
+          const node = stack.pop()
+          if (!node || typeof node !== 'object') continue
+          if (node.type === 'contextScopeItemMention' || node.type === 'beautifulMention') {
+            const target = decodeMentionTarget(node.data?.data)
+            if (target) addRef(node.value || '@dosya', target)
+          }
+          if (Array.isArray(node.children)) {
+            for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i])
+          }
+        }
+      }
+    } catch {}
+    try {
+      for (const el of editor?.querySelectorAll?.('[data-mention], [data-lexical-decorator]') || []) {
+        const title = el.getAttribute?.('title') || el.getAttribute?.('data-uri') || el.getAttribute?.('data-path') || ''
+        if (title && (title.startsWith('file://') || /^[a-zA-Z]:[\\/]|^\//.test(title))) {
+          addRef((el.textContent || '').trim(), fileUriToLocalPath(title))
+        }
+      }
+    } catch {}
+    return refs
+  }
+
+  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [] } = {}) {
     ensureSendGuard()
     if (!prompt || !selected) return
     if (state.pending.size >= 2 || state.creating) return
 
     const composer = findComposer()
+    const activeMentions = Array.isArray(mentions) && mentions.length
+      ? mentions
+      : (clearFromComposer ? extractMentionRefs(findEditor()) : [])
     const hasAttachment = Boolean(clearFromComposer && composer?.querySelector('img, [data-testid*="attachment"], [data-testid*="file-chip"]'))
     if (hasAttachment) {
       showLandingStatus('Not: Doğrudan sağlayıcı bağlantısı şimdilik görsel/dosya eklerini iletemez, yalnızca metin gönderilir.', false, { timeoutMs: 4000 })
@@ -1548,6 +1688,9 @@
       return
     }
     const detectedCwd = detectWorkspaceUri(targetConvId)
+    const mentionNote = activeMentions.length
+      ? `\n\n[Eklenen @ Referansları]\n${activeMentions.map(m => `- ${m.label || '@ref'}: ${m.path}`).join('\n')}`
+      : ''
     const payload = {
       type: 'complete',
       requestId: id,
@@ -1556,7 +1699,7 @@
       ref: selected.ref,
       reasoning,
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
-      messages: await collectContext(prompt),
+      messages: await collectContext(`${prompt}${mentionNote}`),
       system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
     }
     try {
@@ -1576,7 +1719,8 @@
     if (!editor || !selected) return
     const prompt = (editor.innerText || '').trim()
     if (!prompt) return
-    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true })
+    const mentions = extractMentionRefs(editor)
+    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, mentions })
   }
 
   async function copyTextWithFallback(text) {

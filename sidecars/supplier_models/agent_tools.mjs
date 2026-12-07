@@ -52,12 +52,17 @@ function appendCommandAudit(entry, auditLog = defaultAuditLog()) {
   } catch {}
 }
 
-export function resolveSafePath(rootDir, targetPath = '.') {
+const SENSITIVE_PATH_RE = /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i
+
+export function resolveSafePath(rootDir, targetPath = '.', { allowOutside = false } = {}) {
   if (!rootDir) throw new Error('cwd 不能为空')
   const rootReal = realpathSync(String(rootDir))
   if (!statSync(rootReal).isDirectory()) throw new Error(`cwd 不是目录：${rootDir}`)
 
-  const raw = String(targetPath || '.').trim() || '.'
+  let raw = String(targetPath || '.').trim() || '.'
+  if (allowOutside && (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\'))) {
+    raw = path.join(homedir(), raw.slice(1))
+  }
   const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootReal, raw)
 
   const tail = []
@@ -71,13 +76,18 @@ export function resolveSafePath(rootDir, targetPath = '.') {
   const baseReal = existsSync(cur) ? realpathSync(cur) : cur
   const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
 
+  if (SENSITIVE_PATH_RE.test(canonical)) {
+    throw new Error(`Güvenlik politikası: hassas yapılandırma/kimlik bilgisi yoluna erişilemez (${raw})`)
+  }
+
   const rel = path.relative(rootReal, canonical)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const isOutside = rel.startsWith('..') || path.isAbsolute(rel)
+  if (!allowOutside && isOutside) {
     throw new Error(`路径越界：禁止访问工作区之外的路径 (${raw})`)
   }
   return {
     absPath: canonical,
-    relPath: rel ? rel.replace(/\\/g, '/') : '.',
+    relPath: isOutside ? canonical.replace(/\\/g, '/') : (rel ? rel.replace(/\\/g, '/') : '.'),
   }
 }
 
@@ -308,16 +318,21 @@ export function createToolExecutor({
   mode = 'read_only',
   allowCommands = false,
   allowWeb = true,
+  allowOutsideWorkspace = false,
   redact = s => s,
   auditLog = defaultAuditLog(),
   fetchFn,
 } = {}) {
-  const hasWorkspace = Boolean(String(cwd || '').trim())
-  const rootReal = hasWorkspace ? resolveSafePath(cwd, '.').absPath : ''
+  const explicitCwd = String(cwd || '').trim()
+  const allowOutside = Boolean(allowOutsideWorkspace)
+  const effectiveCwd = explicitCwd || (allowOutside ? homedir() : '')
+  const hasWorkspace = Boolean(effectiveCwd)
+  const rootReal = hasWorkspace ? resolveSafePath(effectiveCwd, '.', { allowOutside }).absPath : ''
   const normalizedMode = mode === 'workspace_write' ? 'workspace_write' : 'read_only'
   const canCmd = hasWorkspace && normalizedMode === 'workspace_write' && Boolean(allowCommands)
   const canWeb = allowWeb !== false
   const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace })
+  const resolveTarget = (target = '.') => resolveSafePath(rootReal, target, { allowOutside })
   const filesModified = new Set()
   const originalSnapshots = new Map()
 
@@ -354,7 +369,7 @@ export function createToolExecutor({
       }
 
       if (name === 'list_dir') {
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveTarget(args.path || '.')
         const maxDepth = clamp(args.maxDepth, 1, 5, 2)
         const maxEntries = clamp(args.maxEntries, 1, 500, 200)
         const lines = []
@@ -380,7 +395,7 @@ export function createToolExecutor({
       if (name === 'find_files') {
         const pattern = String(args.pattern || '').trim()
         if (!pattern) return { ok: false, output: 'Error: pattern boş olamaz', summary: 'Boş desen' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveTarget(args.path || '.')
         const maxResults = clamp(args.maxResults, 1, 200, 60)
         const globRe = globToRegex(pattern)
         const lower = pattern.toLowerCase()
@@ -412,7 +427,7 @@ export function createToolExecutor({
       if (name === 'search_files') {
         const query = String(args.query || '')
         if (!query) return { ok: false, output: 'Error: query boş olamaz', summary: 'Boş sorgu' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveTarget(args.path || '.')
         const maxResults = clamp(args.maxResults, 1, 200, 50)
         const regex = args.isRegex ? new RegExp(query) : null
         const matches = []
@@ -458,7 +473,7 @@ export function createToolExecutor({
 
       if (name === 'read_file') {
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveTarget(args.path)
         if (!existsSync(absPath)) {
           return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: 'Dosya yok' }
         }
@@ -484,7 +499,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya yazılamaz.', summary: 'İzin reddedildi' }
         }
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveTarget(args.path)
         captureSnapshot(absPath, relPath)
         const content = String(args.content ?? '')
         mkdirSync(path.dirname(absPath), { recursive: true })
@@ -498,7 +513,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya düzenlenemez.', summary: 'İzin reddedildi' }
         }
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveTarget(args.path)
         const target = String(args.target ?? '')
         const replacement = String(args.replacement ?? '')
         if (!target) return { ok: false, output: 'Error: target boş olamaz', summary: 'Boş hedef' }
@@ -520,7 +535,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: Şu anda read_only modundasınız, dosya silinemez.', summary: 'İzin reddedildi' }
         }
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveTarget(args.path)
         if (!existsSync(absPath) || !statSync(absPath).isFile()) {
           return { ok: false, output: `Error: Dosya bulunamadı veya klasör: ${relPath}`, summary: 'Dosya yok' }
         }
@@ -565,7 +580,7 @@ export function createToolExecutor({
       let after = null
       let deleted = false
       try {
-        const { absPath } = resolveSafePath(rootReal, relPath)
+        const { absPath } = resolveTarget(relPath)
         if (existsSync(absPath)) after = readFileSync(absPath, 'utf8')
         else deleted = true
       } catch {
@@ -586,6 +601,8 @@ export function createToolExecutor({
   return {
     cwd: rootReal,
     hasWorkspace,
+    hasExplicitWorkspace: Boolean(explicitCwd),
+    allowOutsideWorkspace: allowOutside,
     mode: normalizedMode,
     allowCommands: canCmd,
     allowWeb: canWeb,

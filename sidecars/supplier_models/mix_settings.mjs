@@ -29,6 +29,7 @@ export function normalizeMixConfig(raw) {
     chatMaxToolTurns: clampInt(raw?.chatMaxToolTurns, 1, 60, DEFAULT_CHAT_TOOL_TURNS),
     chatTimeoutSec: clampInt(raw?.chatTimeoutSec, 60, 1800, DEFAULT_CHAT_TIMEOUT_SEC),
     useAgentsMd: Boolean(raw?.useAgentsMd),
+    allowOutsideWorkspace: Boolean(raw?.allowOutsideWorkspace),
     customSystemPrompt: typeof raw?.customSystemPrompt === 'string'
       ? raw.customSystemPrompt.slice(0, MAX_CUSTOM_SYSTEM_CHARS)
       : '',

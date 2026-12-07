@@ -161,10 +161,16 @@ function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
     parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
   }
   if (executor.hasWorkspace) {
-    parts.push(`Current workspace root: ${executor.cwd}.`)
+    if (executor.allowOutsideWorkspace && !executor.hasExplicitWorkspace) {
+      parts.push(`No explicit project folder is attached (Outside of Project), and full outside-workspace tool access is ENABLED (default cwd: ${executor.cwd}). Use explicit absolute paths (or @-referenced paths) directly.`)
+    } else if (executor.allowOutsideWorkspace) {
+      parts.push(`Current workspace root: ${executor.cwd}. Outside-workspace file/command access is also ENABLED, so you can read/write explicit paths outside the workspace too.`)
+    } else {
+      parts.push(`Current workspace root: ${executor.cwd}.`)
+    }
     parts.push(executor.mode === 'workspace_write'
-      ? 'You have workspace file read/search/write/edit/delete and `run_command` tools available inside this workspace.'
-      : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
+      ? 'You have workspace file read/search/write/edit/delete and `run_command` tools available.'
+      : 'You have read-only inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`).')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n\n').slice(0, MAX_CHAT_SYSTEM)
@@ -236,6 +242,7 @@ export function createSupplierInjector({
       chatMaxToolTurns: cfg.chatMaxToolTurns,
       chatTimeoutSec: cfg.chatTimeoutSec,
       useAgentsMd: cfg.useAgentsMd,
+      allowOutsideWorkspace: cfg.allowOutsideWorkspace,
       hasCustomSystemPrompt: Boolean(cfg.customSystemPrompt.trim()),
     }
     const signature = JSON.stringify(compact)
@@ -310,6 +317,7 @@ export function createSupplierInjector({
         ...(payload.chatMaxToolTurns !== undefined ? { chatMaxToolTurns: payload.chatMaxToolTurns } : {}),
         ...(payload.chatTimeoutSec !== undefined ? { chatTimeoutSec: payload.chatTimeoutSec } : {}),
         ...(typeof payload.useAgentsMd === 'boolean' ? { useAgentsMd: payload.useAgentsMd } : {}),
+        ...(typeof payload.allowOutsideWorkspace === 'boolean' ? { allowOutsideWorkspace: payload.allowOutsideWorkspace } : {}),
         ...(typeof payload.customSystemPrompt === 'string' ? { customSystemPrompt: payload.customSystemPrompt } : {}),
       }, mixStore)
       for (const targetEntry of sockets.values()) {
@@ -438,17 +446,19 @@ export function createSupplierInjector({
         })
       } else {
         let executor = null
+        const allowOutsideWorkspace = Boolean(mixCfg.allowOutsideWorkspace)
         try {
           executor = createToolExecutor({
             cwd,
             mode: toolsMode === 'full' ? 'workspace_write' : 'read_only',
             allowCommands: toolsMode === 'full',
             allowWeb: true,
+            allowOutsideWorkspace,
             redact,
             auditLog,
           })
         } catch {
-          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, redact, auditLog })
+          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowOutsideWorkspace, redact, auditLog })
         }
 
         const provider = resolveModelRef(ref, providers)

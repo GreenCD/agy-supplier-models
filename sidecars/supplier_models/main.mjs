@@ -183,6 +183,7 @@ async function tick() {
       makeSwitch('blindReviewMix', 'Çoklu Model Paralel Kör İnceleme', 'Ana model gerektiğinde supplier_parallel ile harici modelleri çağırır', Boolean(mix.blindReviewMix)),
       makeSwitch('swarmMix', 'Swarm Modunda Harici Ajanlar', 'Swarm / çoklu ajan görevlerinde harici alt ajanlara iş dağıtır', Boolean(mix.swarmMix)),
       makeSwitch('useAgentsMd', 'AGENTS.md Kurallarını Otomatik Yükle', '~/.gemini/AGENTS.md ve aktif klasör kurallarını sistem promptuna ekler', Boolean(mix.useAgentsMd)),
+      makeSwitch('allowOutsideWorkspace', 'Proje Dışında Tam Araç Yetkisi', 'Klasör açık olmasa da (veya proje dışı @ dosya yollarında) tüm dosya ve komut araçlarına izin verir', Boolean(mix.allowOutsideWorkspace)),
       makeSegmentRow('chatToolsMode', 'Doğrudan Araç Yetkisi', 'Sohbette harici model seçildiğinde geçerlidir', [
         ['off', 'Kapalı'],
         ['web_readonly', 'Web + Salt Okunur'],
@@ -337,6 +338,7 @@ if (isMain) {
           ...(data?.chatMaxToolTurns !== undefined ? { chatMaxToolTurns: data.chatMaxToolTurns } : {}),
           ...(data?.chatTimeoutSec !== undefined ? { chatTimeoutSec: data.chatTimeoutSec } : {}),
           ...(typeof data?.useAgentsMd === 'boolean' ? { useAgentsMd: data.useAgentsMd } : {}),
+          ...(typeof data?.allowOutsideWorkspace === 'boolean' ? { allowOutsideWorkspace: data.allowOutsideWorkspace } : {}),
           ...(typeof data?.customSystemPrompt === 'string' ? { customSystemPrompt: data.customSystemPrompt } : {}),
         })
         injector.syncMixConfig()

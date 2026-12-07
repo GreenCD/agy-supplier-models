@@ -252,6 +252,10 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
     location,
     localStorage,
     CSS: { escape: s => String(s) },
+    atob: globalThis.atob,
+    TextDecoder: globalThis.TextDecoder,
+    URL: globalThis.URL,
+    URLSearchParams: globalThis.URLSearchParams,
     MutationObserver: class { constructor(cb) { this.cb = cb } observe() {} disconnect() {} },
     KeyboardEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o) } },
     InputEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o) } },
@@ -876,6 +880,85 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.ok(env.doc.body.innerHTML || true)
     const restoredEl = env.doc.querySelector('[data-agy-supplier-turn="disk_t1"]')
     assert.ok(restoredEl, 'Restored turn from disk should render into DOM')
+
+    env.cleanup()
+  })
+
+  it('binds selected landing project workspaceUris on startCascade and extracts @mention paths from Lexical nodes', async () => {
+    const env = createHarness({ initialPath: '/' })
+    env.doc.querySelector('[data-testid="conversation-view"]')?.remove()
+
+    const startedArgs = []
+    const navArgs = []
+    const storeState = {
+      newConvoResourceSelector: {
+        isMagicWorkspaceSelected: false,
+        lastSelectedProjectId: 'proj-rt',
+        lastLocalSelection: { kind: 'project', id: 'proj-rt' },
+      },
+      sidebarProjects: {
+        projects: [{ id: 'proj-rt', name: 'Routertest', folderUris: ['file:///c%3A/Routertest'] }],
+      },
+      trajectorySummaries: { summaries: {} },
+      newConvoWorkspace: { workspaceUrisByCascadeId: {} },
+    }
+    const rootChild = env.composer
+    rootChild.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          store: { getState: () => storeState },
+          startCascade: async args => { startedArgs.push(args) },
+          sendUserCascadeMessage: async () => {},
+          getCascadeTrajectory: async () => ({ trajectory: { steps: [] } }),
+          navigate: async args => {
+            navArgs.push(args)
+            env.location.pathname = '/c/uuid-test-1'
+            const newView = env.doc.createElement('div')
+            newView.setAttribute('data-testid', 'conversation-view')
+            env.doc.body.appendChild(newView)
+          },
+          buildRouteTree: () => {},
+        },
+      },
+      return: null,
+    }
+
+    const b64Mention = Buffer.from('\n\x16file:///c%3A/Routertest/app.py', 'utf8').toString('base64')
+    env.editor.__lexicalEditor = {
+      getEditorState: () => ({
+        toJSON: () => ({
+          root: {
+            type: 'root',
+            children: [{
+              type: 'paragraph',
+              children: [
+                { type: 'contextScopeItemMention', value: '@app.py', data: { data: b64Mention } },
+                { type: 'text', text: ' incele' },
+              ],
+            }],
+          },
+        }),
+      }),
+    }
+
+    env.trigger.setAttribute('aria-expanded', 'false')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
+    sendBtn.setAttribute('aria-label', 'Mesaj gönder')
+    env.editor.textContent = '@app.py incele'
+    env.clickEl(sendBtn)
+    await new Promise(resolve => setTimeout(resolve, 400))
+
+    assert.equal(startedArgs.length, 1)
+    assert.equal(startedArgs[0].workspaceUris?.[0], 'file:///c:/Routertest')
+    assert.equal(navArgs.length, 1)
+    assert.equal(navArgs[0].to, '/c/uuid-test-1')
+    assert.equal(navArgs[0].search({})?.project, 'proj-rt')
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].cwd, 'file:///c:/Routertest')
+    assert.match(env.bridgeCalls[0].messages.at(-1).content, /c:\\Routertest\\app\.py/i)
 
     env.cleanup()
   })

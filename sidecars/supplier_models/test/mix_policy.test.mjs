@@ -43,6 +43,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
       chatMaxToolTurns: 30,
       chatTimeoutSec: 600,
       useAgentsMd: false,
+      allowOutsideWorkspace: false,
       customSystemPrompt: '',
       updatedAt: '',
     })
@@ -52,6 +53,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
       chatMaxToolTurns: 99,
       chatTimeoutSec: 1200,
       useAgentsMd: true,
+      allowOutsideWorkspace: true,
       customSystemPrompt: 'Sen Zanteres sistem mimarısın.',
     }, store)
     assert.equal(saved.blindReviewMix, true)
@@ -59,6 +61,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(saved.chatMaxToolTurns, 60)
     assert.equal(saved.chatTimeoutSec, 1200)
     assert.equal(saved.useAgentsMd, true)
+    assert.equal(saved.allowOutsideWorkspace, true)
     assert.equal(saved.customSystemPrompt, 'Sen Zanteres sistem mimarısın.')
     assert.ok(saved.updatedAt)
 
