@@ -1,0 +1,11 @@
+{
+  "agy-supplier-mix-policy": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/mix_policy_hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

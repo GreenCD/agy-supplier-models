@@ -1,0 +1,723 @@
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { appendToolRoundToProtocol } from './agent.mjs'
+import { createToolExecutor } from './agent_tools.mjs'
+import { defaultChatDir, loadChatRecord, saveChatHistory, saveChatSelection } from './chat_store.mjs'
+import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
+import {
+  DEFAULT_CHAT_TIMEOUT_SEC,
+  DEFAULT_CHAT_TOOL_TURNS,
+  defaultMixStore,
+  loadMixConfig,
+  saveMixConfig,
+} from './mix_settings.mjs'
+import { loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+
+const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
+
+export function resolvePortFile({
+  platform = process.platform,
+  env = process.env,
+  home = homedir(),
+  exists = existsSync,
+  readDir = readdirSync,
+} = {}) {
+  if (env.AGY_DEVTOOLS_PORT_FILE) return env.AGY_DEVTOOLS_PORT_FILE
+  if (platform === 'win32') {
+    return join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Antigravity', 'DevToolsActivePort')
+  }
+  if (platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort')
+  }
+  const xdg = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'Antigravity', 'DevToolsActivePort')
+  if (exists(xdg)) return xdg
+  const isWsl = Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP) || exists('/mnt/c/Users')
+  if (isWsl && exists('/mnt/c/Users')) {
+    try {
+      const skip = new Set(['Public', 'Default', 'Default User', 'All Users', 'desktop.ini'])
+      for (const entry of readDir('/mnt/c/Users')) {
+        if (skip.has(entry)) continue
+        const candidate = join('/mnt/c/Users', entry, 'AppData', 'Roaming', 'Antigravity', 'DevToolsActivePort')
+        if (exists(candidate)) return candidate
+      }
+    } catch {}
+  }
+  return xdg
+}
+
+const defaultPortFile = () => resolvePortFile()
+const RUNTIME = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
+const MAX_PROMPT = 200_000
+const MAX_MESSAGES = 50
+const MAX_CHAT_SYSTEM = 48_000
+
+function clampInt(value, min, max, fallback) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return fallback
+  return Math.max(min, Math.min(max, Math.floor(num)))
+}
+
+export function loadAgentsRules({ cwd = '', homeDir = homedir(), maxChars = 24_000 } = {}) {
+  const candidates = []
+  if (homeDir) candidates.push({ label: 'Global AGENTS.md', file: join(homeDir, '.gemini', 'AGENTS.md') })
+  const cleanCwd = String(cwd || '').trim()
+  if (cleanCwd) {
+    candidates.push({ label: 'Workspace AGENTS.md', file: join(cleanCwd, 'AGENTS.md') })
+    candidates.push({ label: 'Workspace Rules.md', file: join(cleanCwd, 'Rules.md') })
+  }
+  const seen = new Set()
+  const chunks = []
+  let used = 0
+  for (const item of candidates) {
+    if (used >= maxChars) break
+    try {
+      if (!existsSync(item.file)) continue
+      const real = realpathSync(item.file)
+      if (seen.has(real)) continue
+      seen.add(real)
+      const content = readFileSync(real, 'utf8').trim()
+      if (!content) continue
+      const remaining = maxChars - used
+      const slice = content.length > remaining ? `${content.slice(0, remaining)}\n... [truncated]` : content
+      chunks.push(`[${item.label}]\n${slice}`)
+      used += slice.length
+    } catch {}
+  }
+  return chunks.join('\n\n')
+}
+
+function targetPage(target) {
+  try {
+    const url = new URL(target.url)
+    return target.type === 'page' && url.protocol === 'https:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+  } catch { return false }
+}
+
+function connectCdp(url) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url)
+    const pending = new Map()
+    const listeners = new Set()
+    const closeListeners = new Set()
+    let sequence = 0
+    let opened = false
+    const timer = setTimeout(() => { socket.close(); reject(new Error('CDP connect timeout')) }, 5000)
+    socket.addEventListener('error', () => { clearTimeout(timer); if (!opened) reject(new Error('CDP unavailable')) }, { once: true })
+    socket.addEventListener('message', event => {
+      let msg
+      try { msg = JSON.parse(event.data) } catch { return }
+      const item = pending.get(msg.id)
+      if (item) {
+        clearTimeout(item.timer)
+        pending.delete(msg.id)
+        msg.error ? item.reject(new Error(msg.error.message || 'CDP error')) : item.resolve(msg.result)
+        return
+      }
+      for (const listener of listeners) { try { listener(msg) } catch {} }
+    })
+    socket.addEventListener('close', () => {
+      clearTimeout(timer)
+      for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('CDP closed')) }
+      pending.clear()
+      for (const listener of closeListeners) { try { listener() } catch {} }
+    })
+    socket.addEventListener('open', () => {
+      opened = true
+      clearTimeout(timer)
+      resolve({
+        onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+        onClose(listener) { closeListeners.add(listener); return () => closeListeners.delete(listener) },
+        send(method, params = {}) {
+          if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('CDP closed'))
+          return new Promise((resolve, reject) => {
+            const id = ++sequence
+            const wait = setTimeout(() => { pending.delete(id); reject(new Error(`${method} timeout`)) }, 30000)
+            pending.set(id, { resolve, reject, timer: wait })
+            socket.send(JSON.stringify({ id, method, params }))
+          })
+        },
+        close() { try { socket.close() } catch {} },
+      })
+    })
+  })
+}
+
+function isToolsUnsupportedError(errText) {
+  return /\b(?:400|422)\b[\s\S]*(?:tool|function|function_declarations|tool_choice)|not\s+support(?:ed)?[\s\S]*tool|unsupported[\s\S]*tool/i.test(String(errText || ''))
+}
+
+function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
+  const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
+  if (agentsRules) {
+    parts.push(`[Kurallar / AGENTS.md]\n${agentsRules}`)
+  }
+  if (executor.allowWeb) {
+    parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
+  }
+  if (executor.hasWorkspace) {
+    parts.push(`Current workspace root: ${executor.cwd}.`)
+    parts.push(executor.mode === 'workspace_write'
+      ? 'You have workspace file read/search/write/edit/delete and `run_command` tools available inside this workspace.'
+      : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
+  }
+  parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
+  return parts.join('\n\n').slice(0, MAX_CHAT_SYSTEM)
+}
+
+export function createSupplierInjector({
+  getCatalog = loadCatalog,
+  log = console.error,
+  flushIntervalMs = 45,
+  portFile = defaultPortFile(),
+  mixStore = defaultMixStore(),
+  healthStore = defaultHealthStore(),
+  chatDir = defaultChatDir(),
+  auditLog,
+} = {}) {
+  const sockets = new Map()
+  const catalogSignature = new Map()
+  const mixSignature = new Map()
+  let stopped = false
+  let busy = false
+  let cdpState = 'unknown'
+  let lastError = ''
+  let lastRequest = null
+  let installedPages = 0
+  let catalogPushRevision = 0
+  let activeWorkspace = ''
+
+  const note = message => {
+    const text = String(message || '')
+    if (text && text !== lastError) { lastError = text; log?.(`[agy-supplier] ${text}`) }
+  }
+  const redact = message => {
+    let text = String(message || '')
+    for (const provider of getCatalog()) {
+      const key = provider.apiKey
+      if (!key || key.length < 4) continue
+      text = text.split(key).join('[REDACTED]')
+      const encoded = encodeURIComponent(key)
+      if (encoded !== key) text = text.split(encoded).join('[REDACTED]')
+    }
+    return text.slice(0, 1000)
+  }
+
+  async function evaluate(entry, expression) {
+    const result = await entry.cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if (result?.exceptionDetails) throw new Error(result.exceptionDetails.text || result.exceptionDetails.exception?.description || 'evaluate failed')
+    return result?.result?.value
+  }
+
+  function publicModels() {
+    return publicCatalog(getCatalog())
+  }
+
+  async function pushCatalog(entry, force = false) {
+    const catalog = publicModels()
+    const signature = JSON.stringify(catalog)
+    if (!force && catalogSignature.get(entry.id) === signature && entry.lastCatalogRevision === catalogPushRevision) return
+    await evaluate(entry, `globalThis.__agySupplier?.setCatalog(${JSON.stringify(catalog)}) ?? null`)
+    catalogSignature.set(entry.id, signature)
+    entry.lastCatalogRevision = catalogPushRevision
+  }
+
+  async function pushMixConfig(entry, force = false) {
+    const cfg = loadMixConfig(mixStore)
+    const compact = {
+      blindReviewMix: cfg.blindReviewMix,
+      swarmMix: cfg.swarmMix,
+      chatToolsMode: cfg.chatToolsMode,
+      chatMaxToolTurns: cfg.chatMaxToolTurns,
+      chatTimeoutSec: cfg.chatTimeoutSec,
+      useAgentsMd: cfg.useAgentsMd,
+      hasCustomSystemPrompt: Boolean(cfg.customSystemPrompt.trim()),
+    }
+    const signature = JSON.stringify(compact)
+    if (!force && mixSignature.get(entry.id) === signature) return
+    await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify(compact)}) ?? null`)
+    mixSignature.set(entry.id, signature)
+  }
+
+  async function pushHydrate(entry, convId) {
+    const cleanConv = String(convId || '').slice(0, 120)
+    if (!cleanConv) return
+    const record = loadChatRecord(cleanConv, chatDir)
+    if (!record) return
+    await evaluate(entry, `globalThis.__agySupplierHost?.hydrate?.(${JSON.stringify(cleanConv)}, ${JSON.stringify(record)}) ?? null`).catch(() => {})
+  }
+
+  async function install(entry) {
+    await entry.cdp.send('Runtime.enable', {}).catch(() => {})
+    await entry.cdp.send('Runtime.addBinding', { name: '__agySupplierBridge' }).catch(() => {})
+    const marker = await evaluate(entry, 'globalThis.__agySupplier?.version ?? null').catch(() => null)
+    if (marker !== VERSION) {
+      await evaluate(entry, RUNTIME)
+    }
+    await pushCatalog(entry, true)
+    await pushMixConfig(entry, true)
+    const activeConv = await evaluate(entry, 'globalThis.__agySupplier?.state?.()?.conversationId ?? ""').catch(() => '')
+    if (activeConv) await pushHydrate(entry, activeConv)
+    entry.injected = true
+    installedPages = [...sockets.values()].filter(x => x.injected).length
+  }
+
+  function cleanupEntry(id) {
+    const entry = sockets.get(id)
+    if (!entry) return
+    entry.injected = false
+    for (const controller of entry.aborts.values()) controller.abort(new Error('Sayfa kapatıldı'))
+    entry.aborts.clear()
+    entry.requestMeta?.clear()
+    try { entry.cdp.close() } catch {}
+    sockets.delete(id)
+    catalogSignature.delete(id)
+    mixSignature.delete(id)
+    installedPages = [...sockets.values()].filter(x => x.injected).length
+  }
+
+  async function handleRequest(entry, payload) {
+    if (!payload) return
+    if (payload.type === 'diag') {
+      log?.(`[agy-supplier][diag] ${JSON.stringify(payload.data || {})}`)
+      return
+    }
+    if (payload.type === 'saveHistory') {
+      const conv = String(payload.conversationId || '').slice(0, 120)
+      if (conv) saveChatHistory(conv, payload.turns, chatDir)
+      return
+    }
+    if (payload.type === 'saveSelection') {
+      const conv = String(payload.conversationId || '').slice(0, 120)
+      if (conv) saveChatSelection(conv, payload.ref || '', chatDir)
+      return
+    }
+    if (payload.type === 'loadHistory') {
+      const conv = String(payload.conversationId || '').slice(0, 120)
+      if (conv) await pushHydrate(entry, conv)
+      return
+    }
+    if (payload.type === 'setMixConfig') {
+      saveMixConfig({
+        ...(typeof payload.blindReviewMix === 'boolean' ? { blindReviewMix: payload.blindReviewMix } : {}),
+        ...(typeof payload.swarmMix === 'boolean' ? { swarmMix: payload.swarmMix } : {}),
+        ...(payload.chatToolsMode ? { chatToolsMode: String(payload.chatToolsMode) } : {}),
+        ...(payload.chatMaxToolTurns !== undefined ? { chatMaxToolTurns: payload.chatMaxToolTurns } : {}),
+        ...(payload.chatTimeoutSec !== undefined ? { chatTimeoutSec: payload.chatTimeoutSec } : {}),
+        ...(typeof payload.useAgentsMd === 'boolean' ? { useAgentsMd: payload.useAgentsMd } : {}),
+        ...(typeof payload.customSystemPrompt === 'string' ? { customSystemPrompt: payload.customSystemPrompt } : {}),
+      }, mixStore)
+      for (const targetEntry of sockets.values()) {
+        await pushMixConfig(targetEntry, true).catch(() => {})
+      }
+      return
+    }
+    const id = String(payload.requestId || '').slice(0, 80)
+    if (!id) return
+    if (payload.type === 'abort') {
+      const controller = entry.aborts.get(id)
+      if (controller) controller.abort(new Error('Kullanıcı üretimi durdurdu'))
+      return
+    }
+    if (payload.type !== 'complete') return
+    const convId = String(payload.conversationId || '').slice(0, 120)
+    const ref = String(payload.ref || '')
+    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => ({
+      role: m?.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m?.content || '').slice(0, MAX_PROMPT),
+    })).filter(m => m.content) : []
+    if (!messages.length) {
+      await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, "Boş mesaj", ${JSON.stringify(convId)})`).catch(() => {})
+      return
+    }
+    if (entry.aborts.has(id)) return
+
+    const mixCfg = loadMixConfig(mixStore)
+    const chatTimeoutMs = clampInt(
+      process.env.AGY_SUPPLIER_CHAT_TIMEOUT_MS || (mixCfg.chatTimeoutSec * 1000),
+      60_000,
+      1_800_000,
+      DEFAULT_CHAT_TIMEOUT_SEC * 1000,
+    )
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(new Error(`Sağlayıcı çağrısı zaman aşımına uğradı (${Math.round(chatTimeoutMs / 1000)} sn)`)), chatTimeoutMs)
+    entry.aborts.set(id, controller)
+    entry.requestMeta.set(id, { convId })
+
+    const reqState = {
+      id,
+      ref,
+      reasoning: String(payload.reasoning || ''),
+      reasoningChars: 0,
+      startedAt: Date.now(),
+      status: 'running',
+    }
+    lastRequest = { ...reqState }
+
+    let answer = ''
+    let reasoningFull = ''
+    let pendingDelta = ''
+    let pendingReasoning = ''
+    let flushTimer = null
+    let flushChain = Promise.resolve()
+    let finished = false
+
+    const flushChunks = () => {
+      flushTimer = null
+      const d = pendingDelta
+      const r = pendingReasoning
+      pendingDelta = ''
+      pendingReasoning = ''
+      if (!d && !r) return
+      flushChain = flushChain.then(async () => {
+        if (finished || controller.signal.aborted) return
+        if (r) {
+          await evaluate(entry, `globalThis.__agySupplierHost?.reasoning(${JSON.stringify(id)}, ${JSON.stringify(r)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        }
+        if (d && !finished && !controller.signal.aborted) {
+          await evaluate(entry, `globalThis.__agySupplierHost?.delta(${JSON.stringify(id)}, ${JSON.stringify(d)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        }
+      })
+    }
+
+    const scheduleFlush = () => {
+      if (flushTimer || finished) return
+      flushTimer = setTimeout(flushChunks, flushIntervalMs)
+    }
+
+    const pushDelta = delta => {
+      if (!delta) return
+      answer += delta
+      pendingDelta += delta
+      scheduleFlush()
+    }
+    const pushReasoning = delta => {
+      if (!delta) return
+      reasoningFull += delta
+      reqState.reasoningChars = reasoningFull.length
+      pendingReasoning += delta
+      scheduleFlush()
+    }
+
+    const emitToolEvent = async ev => {
+      flushChunks()
+      await flushChain.catch(() => {})
+      await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+    }
+
+    try {
+      const providers = getCatalog()
+      const toolsMode = String(payload.toolsMode || mixCfg.chatToolsMode || 'web_readonly')
+      let cwd = String(payload.cwd || activeWorkspace || '').trim()
+      if (/^file:\/\//i.test(cwd)) {
+        try { cwd = fileURLToPath(cwd) } catch { cwd = '' }
+      }
+      const customSystem = mixCfg.customSystemPrompt.trim()
+      const baseSystem = customSystem || String(payload.system || '').slice(0, 8000)
+      const agentsRules = mixCfg.useAgentsMd ? loadAgentsRules({ cwd }) : ''
+      const plainSystem = [baseSystem, agentsRules ? `[Kurallar / AGENTS.md]\n${agentsRules}` : '']
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, MAX_CHAT_SYSTEM)
+
+      if (toolsMode === 'off') {
+        await streamCompletion({
+          ref,
+          messages,
+          system: plainSystem,
+          reasoning: String(payload.reasoning || '').slice(0, 16),
+          signal: controller.signal,
+          providers,
+          onDelta: pushDelta,
+          onReasoning: pushReasoning,
+        })
+      } else {
+        let executor = null
+        try {
+          executor = createToolExecutor({
+            cwd,
+            mode: toolsMode === 'full' ? 'workspace_write' : 'read_only',
+            allowCommands: toolsMode === 'full',
+            allowWeb: true,
+            redact,
+            auditLog,
+          })
+        } catch {
+          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, redact, auditLog })
+        }
+
+        const provider = resolveModelRef(ref, providers)
+        const protocolMessages = provider.protocol === 'gemini'
+          ? messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
+          : messages.map(m => ({ ...m }))
+        const systemPrompt = buildChatSystem(baseSystem, executor, { agentsRules })
+        const maxToolTurns = clampInt(
+          payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
+          1,
+          60,
+          DEFAULT_CHAT_TOOL_TURNS,
+        )
+        const streamIdleMs = Math.min(180_000, chatTimeoutMs)
+        let endedOnTools = false
+
+        for (let turn = 1; turn <= maxToolTurns; turn++) {
+          let sepAdded = false
+          const turnHadAnswerBefore = answer.length > 0
+          const onTurnDelta = d => {
+            if (turnHadAnswerBefore && !sepAdded && d) {
+              sepAdded = true
+              pushDelta('\n\n')
+            }
+            pushDelta(d)
+          }
+
+          let res
+          try {
+            res = await streamTurnWithTools({
+              ref: provider,
+              messages: protocolMessages,
+              system: systemPrompt,
+              reasoning: String(payload.reasoning || '').slice(0, 16),
+              tools: executor.definitions,
+              idleTimeoutMs: streamIdleMs,
+              signal: controller.signal,
+              providers,
+              onDelta: onTurnDelta,
+              onReasoning: pushReasoning,
+            })
+          } catch (err) {
+            if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
+              await streamCompletion({
+                ref,
+                messages,
+                system: plainSystem,
+                reasoning: String(payload.reasoning || '').slice(0, 16),
+                signal: controller.signal,
+                providers,
+                onDelta: pushDelta,
+                onReasoning: pushReasoning,
+              })
+              endedOnTools = false
+              break
+            }
+            throw err
+          }
+
+          if (!res.toolCalls?.length) {
+            endedOnTools = false
+            break
+          }
+          endedOnTools = true
+
+          const toolResults = []
+          for (const tc of res.toolCalls) {
+            const evId = `${turn}_${tc.id || tc.name}`
+            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
+            const result = await executor.execute(tc.name, tc.arguments)
+            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
+            toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
+          }
+          appendToolRoundToProtocol(provider.protocol, protocolMessages, res, toolResults)
+        }
+
+        if (endedOnTools && !controller.signal.aborted) {
+          let sepAdded = false
+          const turnHadAnswerBefore = answer.length > 0
+          await streamTurnWithTools({
+            ref: provider,
+            messages: protocolMessages,
+            system: `${systemPrompt}\n\n[Sistem Notu] Araç çağırma adım sınırına (${maxToolTurns}) ulaşıldı. Yeni araç çağırmadan elde ettiğin verilerle yanıtı özetleyip tamamla.`,
+            reasoning: String(payload.reasoning || '').slice(0, 16),
+            tools: executor.definitions,
+            idleTimeoutMs: streamIdleMs,
+            signal: controller.signal,
+            providers,
+            onDelta: d => {
+              if (turnHadAnswerBefore && !sepAdded && d) {
+                sepAdded = true
+                pushDelta('\n\n')
+              }
+              pushDelta(d)
+            },
+            onReasoning: pushReasoning,
+          }).catch(() => {})
+        }
+      }
+
+      finished = true
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+      pendingDelta = ''
+      pendingReasoning = ''
+      await flushChain.catch(() => {})
+      recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
+      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
+      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
+    } catch (error) {
+      finished = true
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+      pendingDelta = ''
+      pendingReasoning = ''
+      await flushChain.catch(() => {})
+      const reasonMsg = controller.signal.reason?.message || ''
+      const userStopped = controller.signal.aborted && reasonMsg === 'Kullanıcı üretimi durdurdu'
+      if (userStopped) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
+      } else {
+        const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || 'İstek iptal edildi veya zaman aşımına uğradı') : (error?.message || error)
+        const message = redact(rawErr)
+        recordFailure(ref, message, healthStore)
+        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
+      }
+    } finally {
+      clearTimeout(timeout)
+      entry.aborts.delete(id)
+      entry.requestMeta.delete(id)
+    }
+  }
+
+  async function connect(target) {
+    const cdp = await connectCdp(target.webSocketDebuggerUrl)
+    const entry = {
+      id: target.id,
+      title: target.title || '',
+      url: target.url || '',
+      cdp,
+      injected: false,
+      aborts: new Map(),
+      requestMeta: new Map(),
+      lastCatalogRevision: -1,
+    }
+    entry.cdp.onEvent(message => {
+      if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== '__agySupplierBridge') return
+      let payload
+      try { payload = JSON.parse(message.params.payload || '') } catch { return }
+      void handleRequest(entry, payload)
+    })
+    entry.cdp.onClose(() => {
+      if (sockets.get(target.id) === entry) cleanupEntry(target.id)
+    })
+    sockets.set(target.id, entry)
+    await install(entry)
+    return entry
+  }
+
+  async function pages() {
+    let port
+    try {
+      port = readFileSync(portFile, 'utf8').split(/\r?\n/)[0].trim()
+    } catch {
+      cdpState = 'missing'
+      note(`DevToolsActivePort bulunamadı: ${portFile}`)
+      return []
+    }
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const list = await response.json()
+      cdpState = 'ok'
+      return list.filter(targetPage).filter(t => t.webSocketDebuggerUrl)
+    } catch (error) {
+      cdpState = 'unreachable'
+      note(`CDP sayfa listesi okunamadı: ${error?.message || error}`)
+      return []
+    }
+  }
+
+  async function tick() {
+    if (stopped || busy) return
+    busy = true
+    try {
+      const list = await pages()
+      const ids = new Set(list.map(t => t.id))
+      for (const id of [...sockets.keys()]) {
+        if (!ids.has(id)) cleanupEntry(id)
+      }
+      let hadError = false
+      for (const target of list) {
+        if (stopped) break
+        try {
+          let entry = sockets.get(target.id)
+          if (!entry) {
+            entry = await connect(target)
+            continue
+          }
+          entry.title = target.title || entry.title
+          entry.url = target.url || entry.url
+          const marker = await evaluate(entry, 'globalThis.__agySupplier?.version ?? null').catch(() => null)
+          if (marker !== VERSION) {
+            entry.injected = false
+            catalogSignature.delete(entry.id)
+            mixSignature.delete(entry.id)
+            entry.lastCatalogRevision = -1
+            await install(entry)
+          } else {
+            await pushCatalog(entry)
+            await pushMixConfig(entry)
+          }
+        } catch (error) {
+          hadError = true
+          cleanupEntry(target.id)
+          note(redact(error))
+        }
+      }
+      if (!hadError && list.length > 0) lastError = ''
+      installedPages = [...sockets.values()].filter(x => x.injected).length
+    } finally {
+      busy = false
+    }
+  }
+
+  const timer = setInterval(() => void tick(), 1500)
+  timer.unref?.()
+  void tick()
+
+  return {
+    setCatalog() { catalogPushRevision++; void tick() },
+    setWorkspace(dir) {
+      activeWorkspace = String(dir || '').trim()
+      return activeWorkspace
+    },
+    syncMixConfig() {
+      for (const entry of sockets.values()) {
+        void pushMixConfig(entry, true).catch(() => {})
+      }
+    },
+    stop() {
+      stopped = true
+      clearInterval(timer)
+      for (const entry of [...sockets.values()]) {
+        for (const [id, controller] of entry.aborts.entries()) {
+          const convId = entry.requestMeta.get(id)?.convId || ''
+          void evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, "Eklenti servisi yeniden başlatıldı veya durduruldu, lütfen tekrar deneyin", ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+          controller.abort(new Error('Eklenti servisi yeniden başlatıldı veya durduruldu, lütfen tekrar deneyin'))
+        }
+        entry.aborts.clear()
+        entry.requestMeta.clear()
+        setTimeout(() => { try { entry.cdp.close() } catch {} }, 40).unref?.()
+      }
+      sockets.clear()
+      catalogSignature.clear()
+      mixSignature.clear()
+      installedPages = 0
+    },
+    status() {
+      const pub = publicCatalog(getCatalog())
+      return {
+        version: VERSION,
+        cdpState,
+        installedPages,
+        activeWorkspace,
+        pages: [...sockets.values()].map(entry => ({ id: entry.id, title: entry.title, injected: entry.injected })),
+        models: pub.reduce((count, p) => count + p.models.length, 0),
+        providers: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.length })),
+        mixConfig: loadMixConfig(mixStore),
+        lastRequest,
+        lastError,
+        portFile,
+      }
+    },
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "env": {
+    "NODE_USE_ENV_PROXY": "1"
+  },
+  "display_name": "Sağlayıcı Modelleri",
+  "description": "Özel sağlayıcı modellerini Antigravity model seçicisine ekler ve seçili sohbeti doğrudan ilgili sağlayıcıya bağlar.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Sağlayıcı Modelleri",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Sağlayıcı Kontrol Paneli"
+      }
+    ]
+  }
+}

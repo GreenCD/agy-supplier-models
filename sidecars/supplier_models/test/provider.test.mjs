@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, it } from 'node:test'
+import {
+  buildRequestBody,
+  endpointFor,
+  extractDelta,
+  extractError,
+  extractReasoning,
+  findModel,
+  loadCatalog,
+  normalizeMessages,
+  publicCatalog,
+  reasoningBudget,
+  streamCompletion,
+  streamTurnWithTools,
+} from '../provider.mjs'
+
+let server
+let baseUrl = ''
+let handler = (_req, res) => { res.writeHead(404); res.end() }
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', c => { body += c })
+    req.on('end', () => handler(req, res, body))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  baseUrl = `http://127.0.0.1:${server.address().port}`
+})
+
+after(async () => {
+  await new Promise(resolve => server.close(resolve))
+})
+
+const mkProviders = (protocol, url = `${baseUrl}/v1`, models = ['m1']) => [
+  { id: 'p1', name: 'TestProv', protocol, baseUrl: url, apiKey: 'sk-test-secret-1234', models },
+]
+
+describe('provider.mjs catalog and endpoint normalization', () => {
+  it('merges local over shared store and replaces models without unioning', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-prov-'))
+    const shared = path.join(tmp, 'shared.json')
+    const local = path.join(tmp, 'local.json')
+    fs.writeFileSync(shared, JSON.stringify({
+      providers: [
+        { id: 'a', name: 'SharedA', protocol: 'openai', baseUrl: 'https://shared.example/v1', apiKey: 'k1', models: ['old1', 'old2'] },
+        { id: 'b', name: 'SharedB', protocol: 'gemini', baseUrl: 'https://gem.example/v1beta', apiKey: 'k2', models: ['g1'] },
+      ],
+    }))
+    fs.writeFileSync(local, JSON.stringify({
+      providers: [
+        { id: 'a', name: 'LocalA', protocol: 'openai', baseUrl: 'https://local.example/v1', apiKey: 'k_local', models: ['new1'] },
+      ],
+    }))
+    const catalog = loadCatalog({ localStore: local, sharedStore: shared })
+    assert.equal(catalog.length, 2)
+    const a = catalog.find(p => p.id === 'a')
+    assert.equal(a.name, 'LocalA')
+    assert.equal(a.baseUrl, 'https://local.example/v1')
+    assert.equal(a.apiKey, 'k_local')
+    assert.deepEqual(a.models, ['new1'])
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('supports :: inside model names in findModel and publicCatalog', () => {
+    const ps = mkProviders('openai', `${baseUrl}/v1`, ['org::model:v1'])
+    const pub = publicCatalog(ps)
+    assert.equal(pub[0].models[0].ref, 'p1::org::model:v1')
+    const found = findModel('p1::org::model:v1', ps)
+    assert.equal(found.model, 'org::model:v1')
+  })
+
+  it('normalizes endpoint URLs without duplicating paths', () => {
+    assert.equal(endpointFor({ protocol: 'openai', baseUrl: 'https://api.ex.com', model: 'm' }).url, 'https://api.ex.com/v1/chat/completions')
+    assert.equal(endpointFor({ protocol: 'openai', baseUrl: 'https://api.ex.com/v1', model: 'm' }).url, 'https://api.ex.com/v1/chat/completions')
+    assert.equal(endpointFor({ protocol: 'openai', baseUrl: 'https://api.ex.com/v1/chat/completions', model: 'm' }).url, 'https://api.ex.com/v1/chat/completions')
+    assert.equal(endpointFor({ protocol: 'openai-responses', baseUrl: 'https://api.ex.com/v1/responses', model: 'm' }).url, 'https://api.ex.com/v1/responses')
+    assert.equal(endpointFor({ protocol: 'anthropic', baseUrl: 'https://api.ex.com/v1/messages', model: 'm' }).url, 'https://api.ex.com/v1/messages')
+    assert.equal(
+      endpointFor({ protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent', model: 'gemini-2.5-pro' }).url,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',
+    )
+  })
+
+  it('preserves modelMeta from shared ai-providers.json and applies per-model maxTokens fallback', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sup-meta-'))
+    const shared = path.join(tmp, 'ai-providers.json')
+    const local = path.join(tmp, 'config.json')
+    fs.writeFileSync(shared, JSON.stringify({
+      providers: [{
+        id: 'pt', name: 'PowerTools', protocol: 'openai', baseUrl: 'https://api.ex.com/v1', apiKey: 'k',
+        models: ['m1', 'm2'],
+        modelMeta: { m1: { maxTokens: 4096, displayName: 'Model One' } },
+      }],
+    }))
+    const catalog = loadCatalog({ localStore: local, sharedStore: shared })
+    const m1 = findModel('pt::m1', catalog)
+    const m2 = findModel('pt::m2', catalog)
+    assert.equal(m1.maxTokens, 4096)
+    assert.equal(m1.meta.displayName, 'Model One')
+    assert.equal(m2.maxTokens, undefined)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+})
+
+describe('provider.mjs request building and message normalization', () => {
+  it('normalizes messages for anthropic and gemini to start with user and alternate', () => {
+    const msgs = [
+      { role: 'assistant', content: 'stale assistant' },
+      { role: 'user', content: 'u1' },
+      { role: 'user', content: 'u2' },
+      { role: 'assistant', content: 'a1' },
+    ]
+    const norm = normalizeMessages(msgs, 'anthropic')
+    assert.deepEqual(norm, [
+      { role: 'user', content: 'u1\n\nu2' },
+      { role: 'assistant', content: 'a1' },
+    ])
+  })
+
+  it('builds protocol-specific bodies properly (including responses summary and optional openai max_tokens)', () => {
+    assert.equal(reasoningBudget('xhigh'), 24576)
+    const oai = buildRequestBody({ protocol: 'openai', model: 'o3' }, [{ role: 'user', content: 'hi' }], 'sys', 'high')
+    assert.equal('max_tokens' in oai, false)
+    assert.equal(oai.reasoning_effort, 'high')
+
+    const resp = buildRequestBody({ protocol: 'openai-responses', model: 'gpt-5' }, [{ role: 'user', content: 'hi' }], 'sys', 'high')
+    assert.deepEqual(resp.reasoning, { effort: 'high', summary: 'auto' })
+
+    const anth = buildRequestBody({ protocol: 'anthropic', model: 'claude-4' }, [{ role: 'user', content: 'hi' }], 'sys', 'xhigh')
+    assert.deepEqual(anth.thinking, { type: 'enabled', budget_tokens: 24576 })
+    assert.equal(anth.max_tokens, 28672)
+    assert.equal(anth.temperature, 1)
+
+    const gem = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'medium')
+    assert.deepEqual(gem.generationConfig.thinkingConfig, { thinkingBudget: 8192, includeThoughts: true })
+  })
+})
+
+describe('provider.mjs streaming, reasoning, and error handling', () => {
+  it('streams OpenAI with UTF-8 split, BOM, CRLF, and reasoning_content', async () => {
+    handler = (req, res) => {
+      assert.equal(req.url, '/v1/chat/completions')
+      res.writeHead(200, { 'content-type': 'Text/Event-Stream; charset=utf-8' })
+      const bomAndFirst = Buffer.concat([
+        Buffer.from('\uFEFFdata: {"choices":[{"delta":{"reasoning_content":"先想"}}]}\r\n\r\n'),
+      ])
+      const textChunk = Buffer.from('data: {"choices":[{"delta":{"content":"你好世界"}}]}\r\n\r\n')
+      res.write(bomAndFirst)
+      res.write(textChunk.subarray(0, 42))
+      res.write(textChunk.subarray(42))
+      res.end('data: {"choices":[{"delta":{"content":"!"}}]}\nevent: done')
+    }
+    let r = ''
+    const full = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      onReasoning: d => { r += d },
+    })
+    assert.equal(r, '先想')
+    assert.equal(full, '你好世界!')
+  })
+
+  it('splits inline <think>...</think> across chunks for OpenAI', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n')
+      res.write('data: {"choices":[{"delta":{"content":"nk>step1</th"}}]}\n\n')
+      res.write('data: {"choices":[{"delta":{"content":"ink>\\nfinal answer"}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    let r = '', d = ''
+    const full = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      onReasoning: x => { r += x },
+      onDelta: x => { d += x },
+    })
+    assert.equal(r, 'step1')
+    assert.equal(d, 'final answer')
+    assert.equal(full, 'final answer')
+  })
+
+  it('does not duplicate output_text on OpenAI Responses SSE response.completed and extracts non-streaming reasoning', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.reasoning_summary_text.delta","delta":"thought1"}\n\n')
+      res.write('data: {"type":"response.output_text.delta","delta":"Hello "}\n\n')
+      res.write('data: {"type":"response.output_text.delta","delta":"World"}\n\n')
+      res.end('data: {"type":"response.completed","output_text":"Hello World"}\n\n')
+    }
+    let r = ''
+    const full = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai-responses'),
+      onReasoning: x => { r += x },
+    })
+    assert.equal(r, 'thought1')
+    assert.equal(full, 'Hello World')
+
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        output_text: 'resp answer',
+        output: [{ type: 'reasoning', summary: [{ type: 'summary_text', text: 'ns thought' }] }],
+      }))
+    }
+    let r2 = ''
+    const full2 = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai-responses'),
+      onReasoning: x => { r2 += x },
+    })
+    assert.equal(r2, 'ns thought')
+    assert.equal(full2, 'resp answer')
+  })
+
+  it('extracts Anthropic non-streaming thinking and rejects SSE error events', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        content: [
+          { type: 'thinking', thinking: 'deep thought' },
+          { type: 'text', text: 'claude answer' },
+        ],
+      }))
+    }
+    let r = ''
+    const full = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('anthropic'),
+      onReasoning: x => { r += x },
+    })
+    assert.equal(r, 'deep thought')
+    assert.equal(full, 'claude answer')
+
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n')
+    }
+    await assert.rejects(streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('anthropic'),
+    }), /Overloaded/)
+  })
+
+  it('supports Gemini non-streaming JSON arrays and rejects HTTP 200 error payloads', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify([
+        { candidates: [{ content: { parts: [{ thought: true, text: 'gem think' }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'gem answer' }] } }] },
+      ]))
+    }
+    let r = ''
+    const full = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('gemini', `${baseUrl}/v1beta`),
+      onReasoning: x => { r += x },
+    })
+    assert.equal(r, 'gem think')
+    assert.equal(full, 'gem answer')
+
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'insufficient_quota' } }))
+    }
+    await assert.rejects(streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+    }), /insufficient_quota/)
+  })
+
+  it('throws on empty response and extracts generic relay errors', async () => {
+    assert.equal(extractError({ protocol: 'openai' }, { code: 429, msg: 'rate limited' }), 'rate limited')
+    assert.equal(extractDelta({ protocol: 'openai-responses' }, { type: 'response.completed', output_text: 'dup' }, { streaming: true }), '')
+    assert.equal(extractReasoning({ protocol: 'anthropic' }, { content: [{ type: 'thinking', thinking: 't' }] }), 't')
+
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: [DONE]\n\n')
+    }
+    await assert.rejects(streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+    }), /空内容/)
+  })
+
+  it('aborts in-flight stream cleanly', async () => {
+    const ac = new AbortController()
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"part1"}}]}\n\n')
+      setTimeout(() => ac.abort(new Error('用户停止生成')), 25)
+    }
+    let partial = ''
+    await assert.rejects(streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      signal: ac.signal,
+      onDelta: d => { partial += d },
+    }))
+    assert.equal(partial, 'part1')
+  })
+
+  it('streams tool_calls + text/reasoning deltas in streamTurnWithTools across all 4 protocols', async () => {
+    const toolDef = [{ name: 'web_search', description: 'search', parameters: { type: 'object', properties: { query: { type: 'string' } } } }]
+
+    // 1. OpenAI SSE split tool_calls
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"c1","function":{"name":"web_","arguments":"{\\"qu"}}]}}]}\n\n')
+      res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"search","arguments":"ery\\":\\"ai\\"}"}}]}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    let rOai = ''
+    const oai = await streamTurnWithTools({
+      ref: 'p1::m1', messages: [{ role: 'user', content: 'hi' }], tools: toolDef,
+      providers: mkProviders('openai'), onReasoning: d => { rOai += d },
+    })
+    assert.equal(rOai, 'think')
+    assert.deepEqual(oai.toolCalls, [{ id: 'c1', name: 'web_search', arguments: { query: 'ai' } }])
+
+    // 2. OpenAI Responses SSE function_call_arguments.delta
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.output_item.added","item":{"id":"it1","type":"function_call","call_id":"rc1","name":"web_search","arguments":""}}\n\n')
+      res.write('data: {"type":"response.function_call_arguments.delta","item_id":"it1","delta":"{\\"query\\":\\"node\\"}"}\n\n')
+      res.end('data: {"type":"response.completed"}\n\n')
+    }
+    const resp = await streamTurnWithTools({
+      ref: 'p1::m1', messages: [{ role: 'user', content: 'hi' }], tools: toolDef,
+      providers: mkProviders('openai-responses'),
+    })
+    assert.deepEqual(resp.toolCalls, [{ id: 'rc1', name: 'web_search', arguments: { query: 'node' } }])
+
+    // 3. Anthropic SSE input_json_delta
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"web_search","input":{}}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"claude\\"}"}}\n\n')
+      res.end('data: {"type":"content_block_stop","index":0}\n\n')
+    }
+    const anth = await streamTurnWithTools({
+      ref: 'p1::m1', messages: [{ role: 'user', content: 'hi' }], tools: toolDef,
+      providers: mkProviders('anthropic'),
+    })
+    assert.deepEqual(anth.toolCalls, [{ id: 'tu1', name: 'web_search', arguments: { query: 'claude' } }])
+
+    // 4. Gemini SSE functionCall
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"gp"},{"functionCall":{"name":"web_search","args":{"query":"gem"}}}]}}]}\n\n')
+    }
+    const gem = await streamTurnWithTools({
+      ref: 'p1::m1', messages: [{ role: 'user', content: 'hi' }], tools: toolDef,
+      providers: mkProviders('gemini', `${baseUrl}/v1beta`),
+    })
+    assert.equal(gem.reasoning, 'gp')
+    assert.deepEqual(gem.toolCalls, [{ id: 'gem_fc_0', name: 'web_search', arguments: { query: 'gem' } }])
+  })
+})

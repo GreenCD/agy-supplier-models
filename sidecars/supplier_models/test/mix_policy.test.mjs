@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
+
+const HOOK_PATH = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
+
+function runHook(inputObj, envOverrides) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOOK_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...envOverrides },
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', d => { stdout += d })
+    child.stderr.on('data', d => { stderr += d })
+    child.on('error', reject)
+    child.on('exit', code => {
+      try {
+        resolve({ code, stderr, output: JSON.parse(stdout || '{}') })
+      } catch (err) {
+        reject(new Error(`Hook stdout not JSON (${stdout}): ${err.message}`))
+      }
+    })
+    child.stdin.end(JSON.stringify(inputObj))
+  })
+}
+
+describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
+  it('persists mix config and builds redacted autonomous policy directives', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mix-'))
+    const store = path.join(tmp, 'mix-settings.json')
+
+    assert.deepEqual(loadMixConfig(store), {
+      blindReviewMix: false,
+      swarmMix: false,
+      chatToolsMode: 'web_readonly',
+      chatMaxToolTurns: 30,
+      chatTimeoutSec: 600,
+      useAgentsMd: false,
+      customSystemPrompt: '',
+      updatedAt: '',
+    })
+    const saved = saveMixConfig({
+      blindReviewMix: true,
+      swarmMix: false,
+      chatMaxToolTurns: 99,
+      chatTimeoutSec: 1200,
+      useAgentsMd: true,
+      customSystemPrompt: 'Sen Zanteres sistem mimarısın.',
+    }, store)
+    assert.equal(saved.blindReviewMix, true)
+    assert.equal(saved.swarmMix, false)
+    assert.equal(saved.chatMaxToolTurns, 60)
+    assert.equal(saved.chatTimeoutSec, 1200)
+    assert.equal(saved.useAgentsMd, true)
+    assert.equal(saved.customSystemPrompt, 'Sen Zanteres sistem mimarısın.')
+    assert.ok(saved.updatedAt)
+
+    const catalog = [{
+      id: 'p1', name: 'WorkBuddy', protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:9999/v1', apiKey: 'sk-never-leak-this-secret',
+      models: ['glm-5.3', 'kimi-k3.1-pro'],
+    }]
+    assert.equal(buildMixPolicyMessage({ blindReviewMix: false, swarmMix: false }, catalog), '')
+    const msg = buildMixPolicyMessage(saved, catalog)
+    assert.match(msg, /glm-5\.3/)
+    assert.match(msg, /supplier_parallel/)
+    assert.match(msg, /自行判断/)
+    assert.equal(msg.includes('sk-never-leak'), false)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('injects policy on activation, avoids duplicates, updates on toggle, and notifies on deactivation', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-'))
+    const mixStore = path.join(tmp, 'mix.json')
+    const hookState = path.join(tmp, 'hook-state.json')
+    const localCatalog = path.join(tmp, 'local.json')
+    const missingShared = path.join(tmp, 'shared-missing.json')
+
+    fs.writeFileSync(localCatalog, JSON.stringify({
+      providers: [{
+        id: 'wb', name: 'WorkBuddy', protocol: 'openai',
+        baseUrl: 'http://127.0.0.1:8317/v1', apiKey: 'sk-hook-secret-1234',
+        models: ['glm-5.3', 'deepseek-v4.1-flash'],
+      }],
+    }))
+
+    const env = {
+      AGY_SUPPLIER_MIX_STORE: mixStore,
+      AGY_SUPPLIER_HOOK_STATE: hookState,
+      AGY_SUPPLIER_LOCAL_STORE: localCatalog,
+      AGY_SUPPLIER_SHARED_STORE: missingShared,
+    }
+
+    // 1. Both switches off -> {}
+    const r0 = await runHook({ conversationId: 'conv-1', invocationNum: 1 }, env)
+    assert.equal(r0.code, 0)
+    assert.deepEqual(r0.output, {})
+
+    // 2. Enable blindReviewMix -> injects directive without leaking key
+    saveMixConfig({ blindReviewMix: true, swarmMix: false }, mixStore)
+    const r1 = await runHook({ conversationId: 'conv-1', invocationNum: 2 }, env)
+    assert.equal(r1.code, 0)
+    assert.equal(r1.output.injectSteps.length, 1)
+    const injected1 = r1.output.injectSteps[0].systemMessage.systemMessage
+    assert.match(injected1, /多模型并发盲评混合第三方=开启/)
+    assert.match(injected1, /supplier_parallel/)
+    assert.equal(injected1.includes('sk-hook-secret'), false)
+
+    // 3. Same conversation & unchanged state -> {} (no spam)
+    const r2 = await runHook({ conversationId: 'conv-1', invocationNum: 3 }, env)
+    assert.deepEqual(r2.output, {})
+
+    // 4. Enable swarmMix too -> injects updated directive
+    saveMixConfig({ blindReviewMix: true, swarmMix: true }, mixStore)
+    const r3 = await runHook({ conversationId: 'conv-1', invocationNum: 4 }, env)
+    const injected3 = r3.output.injectSteps[0].systemMessage.systemMessage
+    assert.match(injected3, /蜂群模式混合启用第三方=开启/)
+    assert.match(injected3, /supplier_agent_run/)
+
+    // 5. Turn both off -> injects one-time deactivation notice, then {}
+    saveMixConfig({ blindReviewMix: false, swarmMix: false }, mixStore)
+    const r4 = await runHook({ conversationId: 'conv-1', invocationNum: 5 }, env)
+    assert.match(r4.output.injectSteps[0].systemMessage.systemMessage, /已关闭/)
+    const r5 = await runHook({ conversationId: 'conv-1', invocationNum: 6 }, env)
+    assert.deepEqual(r5.output, {})
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+})

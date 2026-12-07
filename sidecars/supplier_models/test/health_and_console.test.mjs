@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, it } from 'node:test'
+import {
+  isCoolingDown,
+  loadHealthStore,
+  normalizeFamily,
+  parseCooldownUntil,
+  pickFallbackModel,
+  recordFailure,
+  recordSuccess,
+  resetHealth,
+} from '../health.mjs'
+import { SIDE_PANEL_HTML } from '../main.mjs'
+import { buildMixPolicyMessage } from '../mix_settings.mjs'
+import { probeModel } from '../provider.mjs'
+
+describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', () => {
+  let server
+  let baseUrl = ''
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}')
+        if (parsed.model === 'kimi-k3.1-pro') {
+          res.writeHead(503, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            error: {
+              code: 503,
+              message: '无可用账号: 最早恢复=2026-11-29 01:41:44',
+              type: 'no_available_account',
+            },
+          }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    baseUrl = `http://127.0.0.1:${server.address().port}`
+  })
+
+  after(async () => {
+    await new Promise(resolve => server.close(resolve))
+  })
+
+  it('parses Chinese cooldown timestamps, Retry-After, and consecutive failures', () => {
+    const now = Date.parse('2026-11-29T00:10:00')
+    const ts1 = parseCooldownUntil('HTTP 503: 无可用账号，最早恢复=2026-11-29 01:41:44', now)
+    assert.equal(ts1, Date.parse('2026-11-29T01:41:44'))
+
+    const ts2 = parseCooldownUntil('HTTP 429 retry-after: 45', now)
+    assert.equal(ts2, now + 45_000)
+
+    const ts3 = parseCooldownUntil('HTTP 503 overloaded', now)
+    assert.equal(ts3, now + 300_000)
+
+    assert.equal(parseCooldownUntil('invalid JSON body', now), 0)
+  })
+
+  it('tracks EWMA latency, prefers same-family healthy fallback, and supports resetHealth', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hlth-'))
+    const store = path.join(tmp, 'health.json')
+
+    recordSuccess('p2::kimi-k31', 1000, store)
+    recordSuccess('p2::kimi-k31', 500, store)
+    const entry = loadHealthStore(store)['p2::kimi-k31']
+    assert.equal(entry.status, 'ok')
+    assert.equal(entry.ewmaMs, 850)
+    assert.equal(entry.okCount, 2)
+
+    recordFailure('p1::kimi-k3.1-pro', 'HTTP 503: no_available_account', store)
+    assert.equal(isCoolingDown('p1::kimi-k3.1-pro', store).cooling, true)
+
+    assert.equal(normalizeFamily('kimi-k3.1-pro'), 'kimi')
+    assert.equal(normalizeFamily('kimi-k31'), 'kimi')
+
+    const providers = [
+      { id: 'p1', name: 'WB', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'k1', models: ['kimi-k3.1-pro', 'glm-5.3'] },
+      { id: 'p2', name: 'BD', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'k2', models: ['kimi-k31'] },
+    ]
+    const fb = pickFallbackModel('p1::kimi-k3.1-pro', providers, { storePath: store })
+    assert.equal(fb.ref, 'p2::kimi-k31')
+
+    resetHealth('p1::kimi-k3.1-pro', store)
+    assert.equal(isCoolingDown('p1::kimi-k3.1-pro', store).cooling, false)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('probes models via probeModel and annotates cooldown/latency in buildMixPolicyMessage', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-probe-'))
+    const store = path.join(tmp, 'health.json')
+    const providers = [
+      { id: 'p1', name: 'WB', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'k1', models: ['kimi-k3.1-pro', 'glm-5.3'] },
+    ]
+
+    const okProbe = await probeModel('p1::glm-5.3', { providers, healthStore: store })
+    assert.equal(okProbe.ok, true)
+    const badProbe = await probeModel('p1::kimi-k3.1-pro', { providers, healthStore: store })
+    assert.equal(badProbe.ok, false)
+
+    const policy = buildMixPolicyMessage({ blindReviewMix: true, swarmMix: true }, providers, loadHealthStore(store))
+    assert.match(policy, /glm-5\.3 \(p1::glm-5\.3\) \[~/)
+    assert.match(policy, /kimi-k3\.1-pro \(p1::kimi-k3\.1-pro\) \[冷却中/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('renders unified interactive console HTML safely with preload, token header, and controls', () => {
+    assert.equal(SIDE_PANEL_HTML.includes('.innerHTML'), false)
+    assert.ok(SIDE_PANEL_HTML.includes('/preload.js'))
+    assert.ok(SIDE_PANEL_HTML.includes('x-sidecar-token'))
+    assert.ok(SIDE_PANEL_HTML.includes('/api/mix'))
+    assert.ok(SIDE_PANEL_HTML.includes('/api/probe'))
+    assert.ok(SIDE_PANEL_HTML.includes('/api/health/reset'))
+    assert.ok(SIDE_PANEL_HTML.includes('/api/workspace'))
+    assert.ok(SIDE_PANEL_HTML.includes('onWorkspaceChange'))
+  })
+})
