@@ -13,7 +13,7 @@ import {
   loadMixConfig,
   saveMixConfig,
 } from './mix_settings.mjs'
-import { loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 
@@ -146,6 +146,10 @@ function connectCdp(url) {
 
 function isToolsUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:tool|function|function_declarations|tool_choice)|not\s+support(?:ed)?[\s\S]*tool|unsupported[\s\S]*tool/i.test(String(errText || ''))
+}
+
+function isImagesUnsupportedError(errText) {
+  return /\b(?:400|422)\b[\s\S]*(?:image|vision|multimodal|image_url|input_image|inlineData|content.*string)|not\s+support(?:ed)?[\s\S]*(?:image|vision|multimodal)|unsupported[\s\S]*(?:image|vision)/i.test(String(errText || ''))
 }
 
 export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
@@ -386,10 +390,23 @@ export function createSupplierInjector({
     if (payload.type !== 'complete') return
     const convId = String(payload.conversationId || '').slice(0, 120)
     const ref = String(payload.ref || '')
-    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => ({
-      role: m?.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m?.content || '').slice(0, MAX_PROMPT),
-    })).filter(m => m.content) : []
+    const topImages = cleanImages(payload.images)
+    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
+      const imgs = cleanImages(m?.images)
+      return {
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content || '').slice(0, MAX_PROMPT),
+        ...(imgs.length ? { images: imgs } : {}),
+      }
+    }).filter(m => m.content || m.images?.length) : []
+    if (topImages.length && messages.length) {
+      const last = messages[messages.length - 1]
+      if (last.role === 'user' && !last.images?.length) last.images = topImages
+    }
+    const hasImages = messages.some(m => m.images?.length)
+    const textOnlyMessages = () => messages
+      .map(m => ({ role: m.role, content: m.content || (m.images?.length ? '[Görsel eki]' : '') }))
+      .filter(m => m.content)
     if (!messages.length) {
       await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, "Boş mesaj", ${JSON.stringify(convId)})`).catch(() => {})
       return
@@ -405,9 +422,20 @@ export function createSupplierInjector({
     )
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(new Error(`Sağlayıcı çağrısı zaman aşımına uğradı (${Math.round(chatTimeoutMs / 1000)} sn)`)), chatTimeoutMs)
-    entry.aborts.set(id, controller)
-    entry.requestMeta.set(id, { convId })
-
+    const fmtElapsed = ms => {
+      const sec = Math.max(1, Math.round(Number(ms || 0) / 1000))
+      return sec >= 60 ? `${Math.floor(sec / 60)}dk ${sec % 60}sn` : `${sec}sn`
+    }
+    let connected = false
+    let keepaliveSeen = false
+    let hasToolStream = false
+    let answer = ''
+    let reasoningFull = ''
+    let pendingDelta = ''
+    let pendingReasoning = ''
+    let flushTimer = null
+    let flushChain = Promise.resolve()
+    let finished = false
     const reqState = {
       id,
       ref,
@@ -416,15 +444,37 @@ export function createSupplierInjector({
       startedAt: Date.now(),
       status: 'running',
     }
-    lastRequest = { ...reqState }
+    const sendWaitStatus = () => {
+      if (finished || controller.signal.aborted || answer || reasoningFull || hasToolStream) return
+      const elapsed = fmtElapsed(Date.now() - reqState.startedAt)
+      const statusText = keepaliveSeen
+        ? `Üst akışa bağlandı, ilk yanıt bekleniyor (keepalive aktif · ${elapsed})`
+        : (connected ? `Üst akışa bağlandı, model çıktısı bekleniyor… (${elapsed})` : '')
+      void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(statusText)}) ? 1 : 0`).catch(() => {})
+    }
+    const onConnected = () => {
+      if (connected) return
+      connected = true
+      sendWaitStatus()
+    }
+    const onKeepalive = () => {
+      connected = true
+      keepaliveSeen = true
+      sendWaitStatus()
+    }
+    const heartbeatTimer = setInterval(() => {
+      if (finished || controller.signal.aborted) return
+      if (!answer && !reasoningFull && !hasToolStream && (connected || Date.now() - reqState.startedAt >= 12_000)) {
+        sendWaitStatus()
+      } else {
+        void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+      }
+    }, 10_000)
+    heartbeatTimer.unref?.()
+    entry.aborts.set(id, controller)
+    entry.requestMeta.set(id, { convId })
 
-    let answer = ''
-    let reasoningFull = ''
-    let pendingDelta = ''
-    let pendingReasoning = ''
-    let flushTimer = null
-    let flushChain = Promise.resolve()
-    let finished = false
+    lastRequest = { ...reqState }
 
     const flushChunks = () => {
       flushTimer = null
@@ -485,16 +535,38 @@ export function createSupplierInjector({
         .slice(0, MAX_CHAT_SYSTEM)
 
       if (toolsMode === 'off') {
-        await streamCompletion({
-          ref,
-          messages,
-          system: plainSystem,
-          reasoning: String(payload.reasoning || '').slice(0, 16),
-          signal: controller.signal,
-          providers,
-          onDelta: pushDelta,
-          onReasoning: pushReasoning,
-        })
+        try {
+          await streamCompletion({
+            ref,
+            messages,
+            system: plainSystem,
+            reasoning: String(payload.reasoning || '').slice(0, 16),
+            signal: controller.signal,
+            providers,
+            onDelta: pushDelta,
+            onReasoning: pushReasoning,
+            onConnected,
+            onKeepalive,
+          })
+        } catch (err) {
+          if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
+            pushDelta('> Mevcut model görsel girdiyi desteklemiyor; otomatik olarak salt metin moduna geçildi.\n\n')
+            await streamCompletion({
+              ref,
+              messages: textOnlyMessages(),
+              system: plainSystem,
+              reasoning: String(payload.reasoning || '').slice(0, 16),
+              signal: controller.signal,
+              providers,
+              onDelta: pushDelta,
+              onReasoning: pushReasoning,
+              onConnected,
+              onKeepalive,
+            })
+          } else {
+            throw err
+          }
+        }
       } else {
         let executor = null
         const allowOutsideWorkspace = Boolean(mixCfg.allowOutsideWorkspace)
@@ -513,9 +585,8 @@ export function createSupplierInjector({
         }
 
         const provider = resolveModelRef(ref, providers)
-        const protocolMessages = provider.protocol === 'gemini'
-          ? messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
-          : messages.map(m => ({ ...m }))
+        let protocolMessages = formatProtocolMessages(messages, provider.protocol)
+        let imagesStripped = false
         const systemPrompt = buildChatSystem(baseSystem, executor, { agentsRules })
         const maxToolTurns = clampInt(
           payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
@@ -523,11 +594,12 @@ export function createSupplierInjector({
           60,
           DEFAULT_CHAT_TOOL_TURNS,
         )
-        const streamIdleMs = Math.min(180_000, chatTimeoutMs)
+        const streamIdleMs = Math.min(240_000, chatTimeoutMs)
         let endedOnTools = false
         let emptyRetries = 0
         let lengthRetries = 0
         let systemOverride = systemPrompt
+        let lastToolProgressAt = 0
 
         for (let turn = 1; turn <= maxToolTurns; turn++) {
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
@@ -539,6 +611,15 @@ export function createSupplierInjector({
               pushDelta('\n\n')
             }
             pushDelta(d)
+          }
+          const onToolDelta = info => {
+            if (finished || controller.signal.aborted || !info?.name || !(info.argsChars > 0)) return
+            hasToolStream = true
+            const now = Date.now()
+            if (now - lastToolProgressAt < 700) return
+            lastToolProgressAt = now
+            const statusText = `${info.name} · argüman üretiliyor (${info.argsChars} krk)`
+            void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(statusText)}) ? 1 : 0`).catch(() => {})
           }
 
           let res
@@ -554,19 +635,32 @@ export function createSupplierInjector({
               providers,
               onDelta: onTurnDelta,
               onReasoning: pushReasoning,
+              onToolDelta,
+              onConnected,
+              onKeepalive,
             })
             systemOverride = systemPrompt
           } catch (err) {
+            if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
+              imagesStripped = true
+              protocolMessages = formatProtocolMessages(textOnlyMessages(), provider.protocol)
+              pushDelta('> Mevcut model görsel girdiyi desteklemiyor; otomatik olarak salt metin moduna geçildi.\n\n')
+              turn -= 1
+              continue
+            }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
+              const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
               await streamCompletion({
                 ref,
-                messages,
+                messages: fallbackMsgs,
                 system: plainSystem,
                 reasoning: String(payload.reasoning || '').slice(0, 16),
                 signal: controller.signal,
                 providers,
                 onDelta: pushDelta,
                 onReasoning: pushReasoning,
+                onConnected,
+                onKeepalive,
               })
               endedOnTools = false
               break
@@ -631,6 +725,8 @@ export function createSupplierInjector({
               pushDelta(d)
             },
             onReasoning: pushReasoning,
+            onConnected,
+            onKeepalive,
           }).catch(() => {})
         }
       }
@@ -663,6 +759,7 @@ export function createSupplierInjector({
       }
     } finally {
       clearTimeout(timeout)
+      clearInterval(heartbeatTimer)
       entry.aborts.delete(id)
       entry.requestMeta.delete(id)
     }
@@ -764,8 +861,15 @@ export function createSupplierInjector({
   timer.unref?.()
   void tick()
 
+  const activeRequests = () => {
+    let count = 0
+    for (const entry of sockets.values()) count += entry.aborts.size
+    return count
+  }
+
   return {
     setCatalog() { catalogPushRevision++; void tick() },
+    activeRequests,
     setWorkspace(dir) {
       activeWorkspace = String(dir || '').trim()
       return activeWorkspace
@@ -799,6 +903,7 @@ export function createSupplierInjector({
         version: VERSION,
         cdpState,
         installedPages,
+        activeRequests: activeRequests(),
         activeWorkspace,
         pages: [...sockets.values()].map(entry => ({ id: entry.id, title: entry.title, injected: entry.injected })),
         models: pub.reduce((count, p) => count + p.models.length, 0),

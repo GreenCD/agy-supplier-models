@@ -84,6 +84,11 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       req.on('end', () => {
         const parsed = JSON.parse(body || '{}')
         const text = parsed.messages?.find(m => m.role === 'user')?.content || ''
+        if (parsed.messages?.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url'))) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'This model does not support image_url / vision input' } }))
+          return
+        }
         if (text === 'tools-12-turns') {
           const toolCount = parsed.messages.filter(m => m.role === 'tool').length
           res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -154,6 +159,18 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           res.end(`fail raw=sk-key/with+plus enc=${encodeURIComponent('sk-key/with+plus')}`)
           return
         }
+        if (text === 'keepalive-and-tool-progress') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!parsed.messages.some(m => m.role === 'tool')) {
+            res.write(': keepalive\n\n')
+            res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"kp1","function":{"name":"read_file","arguments":"{\\"path\\":\\"hello.txt\\"}"}}]}}]}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          res.write('data: {"choices":[{"delta":{"content":"Done after keepalive"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'hang-for-stop') {
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           res.write('data: {"choices":[{"delta":{"content":"started"}}]}\n\n')
@@ -221,6 +238,7 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           else if (expr.includes('__agySupplierHost?.toolEvent')) evalLog.push({ kind: 'toolEvent', expr })
           else if (expr.includes('__agySupplierHost?.error')) evalLog.push({ kind: 'error', expr })
           else if (expr.includes('__agySupplierHost?.stopped')) evalLog.push({ kind: 'stopped', expr })
+          else if (expr.includes('__agySupplierHost?.heartbeat')) evalLog.push({ kind: 'heartbeat', expr })
           else if (expr.includes('__agySupplierHost?.hydrate')) evalLog.push({ kind: 'hydrate', expr })
           wsClient.send({ id: msg.id, result: { result: { value: { ok: true } } } })
           return
@@ -627,5 +645,46 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(count, 5)
     assert.match(msgs[1].content, /kısaltıldı/)
     assert.equal(msgs.at(-1).content.startsWith('FILE_7_CONTENT_'), true)
+  })
+
+  it('tracks activeRequests(), falls back cleanly on unsupported image input, and forwards keepalive/tool-delta heartbeats', async () => {
+    assert.equal(injector.activeRequests(), 0)
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_img_fallback',
+          conversationId: 'convImg',
+          ref: 'p1::m1',
+          toolsMode: 'off',
+          messages: [{ role: 'user', content: 'describe pic', images: ['data:image/png;base64,iVBORw0KGgo='] }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 140))
+    assert.ok(evalLog.some(x => (x.kind === 'delta' || x.kind === 'complete') && x.expr.includes('görsel girdiyi desteklemiyor')))
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('T1T2')))
+
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_keepalive_hb',
+          conversationId: 'convHb',
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'keepalive-and-tool-progress' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 140))
+    assert.ok(evalLog.some(x => x.expr.includes('heartbeat') && x.expr.includes('argüman üretiliyor')))
+    assert.equal(injector.activeRequests(), 0)
   })
 })

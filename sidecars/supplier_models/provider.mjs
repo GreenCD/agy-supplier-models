@@ -141,20 +141,98 @@ export function endpointFor(provider) {
   }
 }
 
+const DATA_IMAGE_PREFIX_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,/i
+const MAX_IMAGES_PER_MESSAGE = 4
+const MAX_IMAGE_DATA_URL_CHARS = 5_600_000
+const MAX_TOTAL_IMAGE_CHARS = 12_000_000
+
+export function cleanImages(images) {
+  if (!Array.isArray(images) || !images.length) return []
+  const out = []
+  let totalChars = 0
+  for (const item of images) {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break
+    const rawUrl = typeof item === 'string' ? item : String(item?.dataUrl || item?.url || '')
+    const trimmed = rawUrl.trim()
+    if (!trimmed || trimmed.length > MAX_IMAGE_DATA_URL_CHARS) continue
+    const match = trimmed.match(DATA_IMAGE_PREFIX_RE)
+    if (!match) continue
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase()
+    const base64 = trimmed.slice(match[0].length).replace(/\s+/g, '')
+    if (base64.length < 4 || /[^A-Za-z0-9+/=]/.test(base64)) continue
+    const padIdx = base64.indexOf('=')
+    if (padIdx !== -1 && /[^=]/.test(base64.slice(padIdx))) continue
+    const dataUrl = `data:${mimeType};base64,${base64}`
+    if (totalChars + dataUrl.length > MAX_TOTAL_IMAGE_CHARS) break
+    totalChars += dataUrl.length
+    out.push({ mimeType, base64, dataUrl })
+  }
+  return out
+}
+
+export function formatProtocolMessages(messages, protocol) {
+  const normalized = normalizeMessages(messages, protocol)
+  if (protocol === 'openai') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = []
+      if (m.content) parts.push({ type: 'text', text: m.content })
+      for (const img of m.images) parts.push({ type: 'image_url', image_url: { url: img.dataUrl } })
+      return { role: m.role, content: parts }
+    })
+  }
+  if (protocol === 'openai-responses') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = []
+      if (m.content) parts.push({ type: 'input_text', text: m.content })
+      for (const img of m.images) parts.push({ type: 'input_image', image_url: img.dataUrl })
+      return { role: m.role, content: parts }
+    })
+  }
+  if (protocol === 'anthropic') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = m.images.map(img => ({
+        type: 'image',
+        source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
+      }))
+      if (m.content) parts.push({ type: 'text', text: m.content })
+      return { role: m.role, content: parts }
+    })
+  }
+  return normalized.map(m => {
+    const parts = []
+    if (m.images?.length) {
+      for (const img of m.images) parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } })
+    }
+    if (m.content) parts.push({ text: m.content })
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts }
+  })
+}
+
 export function normalizeMessages(messages, protocol) {
   const cleaned = (Array.isArray(messages) ? messages : [])
-    .map(m => ({
-      role: m?.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m?.content || '').trim(),
-    }))
-    .filter(m => m.content)
+    .map(m => {
+      const images = cleanImages(m?.images)
+      return {
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content || '').trim(),
+        ...(images.length ? { images } : {}),
+      }
+    })
+    .filter(m => m.content || m.images?.length)
   if (protocol !== 'anthropic' && protocol !== 'gemini') return cleaned
   const out = []
   for (const msg of cleaned) {
     if (!out.length && msg.role === 'assistant') continue
     const prev = out[out.length - 1]
-    if (prev && prev.role === msg.role) prev.content = `${prev.content}\n\n${msg.content}`
-    else out.push({ ...msg })
+    if (prev && prev.role === msg.role) {
+      if (msg.content) prev.content = prev.content ? `${prev.content}\n\n${msg.content}` : msg.content
+      if (msg.images?.length) prev.images = [...(prev.images || []), ...msg.images].slice(0, MAX_IMAGES_PER_MESSAGE)
+    } else {
+      out.push({ ...msg, ...(msg.images ? { images: [...msg.images] } : {}) })
+    }
   }
   return out
 }
@@ -162,11 +240,11 @@ export function normalizeMessages(messages, protocol) {
 function bodyFor(provider, messages, system, reasoning = '') {
   const effort = cleanReasoning(reasoning)
   const budget = reasoningBudget(effort)
-  const normalized = normalizeMessages(messages, provider.protocol)
+  const formatted = formatProtocolMessages(messages, provider.protocol)
   if (provider.protocol === 'openai') {
     return {
       model: provider.model,
-      messages: [...(system ? [{ role: 'system', content: system }] : []), ...normalized],
+      messages: [...(system ? [{ role: 'system', content: system }] : []), ...formatted],
       stream: true,
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
@@ -176,7 +254,7 @@ function bodyFor(provider, messages, system, reasoning = '') {
     return {
       model: provider.model,
       instructions: system || undefined,
-      input: normalized.map(m => ({ role: m.role, content: m.content })),
+      input: formatted,
       stream: true,
       max_output_tokens: provider.maxTokens || 8192,
       ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
@@ -187,14 +265,14 @@ function bodyFor(provider, messages, system, reasoning = '') {
     return {
       model: provider.model,
       system: system || undefined,
-      messages: normalized,
+      messages: formatted,
       stream: true,
       max_tokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
     }
   }
   return {
-    contents: normalized.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+    contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       maxOutputTokens: provider.maxTokens || 8192,
@@ -243,7 +321,10 @@ export function extractReasoning(provider, payload) {
   if (provider.protocol === 'openai') {
     const delta = payload?.choices?.[0]?.delta
     const message = payload?.choices?.[0]?.message
-    return textFrom(delta?.reasoning_content ?? delta?.reasoning ?? message?.reasoning_content ?? message?.reasoning)
+    return textFrom(
+      delta?.reasoning_content ?? delta?.reasoning ?? delta?.thinking ?? delta?.reasoning_details
+      ?? message?.reasoning_content ?? message?.reasoning ?? message?.thinking ?? message?.reasoning_details,
+    )
   }
   if (provider.protocol === 'openai-responses') {
     if (payload?.type === 'response.reasoning_summary_text.delta' || payload?.type === 'response.reasoning_text.delta') {
@@ -377,9 +458,23 @@ function createThinkSplitter(emitReasoning, emitDelta) {
   }
 }
 
-export async function streamCompletion({ ref, messages, system, reasoning = '', onDelta, onReasoning, signal, providers = loadCatalog() }) {
+export async function streamCompletion({
+  ref,
+  messages,
+  system,
+  reasoning = '',
+  onDelta,
+  onReasoning,
+  onActivity,
+  onConnected,
+  onKeepalive,
+  keepaliveTimeoutMs = 420_000,
+  signal,
+  providers = loadCatalog(),
+}) {
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
+  const startedAt = Date.now()
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -390,11 +485,14 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
     const body = await res.text().catch(() => '')
     throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
   }
+  onConnected?.()
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
   let full = ''
   let reasoningFull = ''
-  const emit = text => { if (text) { full += text; onDelta?.(text, full) } }
-  const emitReasoning = text => { if (text) { reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+  let receivedPayload = false
+  let keepaliveCount = 0
+  const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
+  const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
 
   if (!contentType.includes('text/event-stream')) {
     const data = await res.json()
@@ -444,12 +542,22 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
 
   const processLine = line => {
     if (line === '') { flush(); return }
+    if (line.startsWith(':')) {
+      keepaliveCount += 1
+      const elapsedMs = Date.now() - startedAt
+      onKeepalive?.({ count: keepaliveCount, elapsedMs })
+      if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
+        throw new Error('Üst akış uzun süredir yalnızca keepalive sinyali döndürüyor, içerik üretmiyor. Lütfen yeniden deneyin veya akıl yürütme seviyesini düşürün.')
+      }
+      return
+    }
     if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
   }
 
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
+    onActivity?.()
     let chunkText = decoder.decode(value, { stream: true })
     if (firstChunk) {
       firstChunk = false
@@ -731,13 +839,19 @@ export async function streamTurnWithTools({
   tools = [],
   onDelta,
   onReasoning,
+  onToolDelta,
+  onActivity,
+  onConnected,
+  onKeepalive,
   signal,
-  idleTimeoutMs = 90_000,
+  idleTimeoutMs = 240_000,
+  keepaliveTimeoutMs = 420_000,
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider)
   const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const startedAt = Date.now()
 
   const idleAc = new AbortController()
   const combinedSignal = signal ? AbortSignal.any([signal, idleAc.signal]) : idleAc.signal
@@ -761,6 +875,7 @@ export async function streamTurnWithTools({
       const errText = await res.text().catch(() => '')
       throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
     }
+    onConnected?.()
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
@@ -772,8 +887,10 @@ export async function streamTurnWithTools({
 
     let full = ''
     let reasoningFull = ''
-    const emit = text => { if (text) { full += text; onDelta?.(text, full) } }
-    const emitReasoning = text => { if (text) { reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+    let receivedPayload = false
+    let keepaliveCount = 0
+    const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
+    const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
 
     const oaiToolMap = new Map()
@@ -819,6 +936,7 @@ export async function streamTurnWithTools({
           if (typeof tc?.function?.arguments === 'string') cur.args += tc.function.arguments
           else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') cur.args = JSON.stringify(tc.function.arguments)
           oaiToolMap.set(idx, cur)
+          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
         }
         return
       }
@@ -831,14 +949,20 @@ export async function streamTurnWithTools({
         const dText = extractDelta(provider, payload, { streaming: true })
         if (dText) emit(dText)
         if (payload?.type === 'response.output_item.added' && payload?.item?.id) {
-          respItemsById.set(payload.item.id, { ...payload.item, arguments: payload.item.arguments || '' })
+          const item = { ...payload.item, arguments: payload.item.arguments || '' }
+          respItemsById.set(payload.item.id, item)
+          if (item.type === 'function_call' && item.name) {
+            receivedPayload = true
+            onToolDelta?.({ index: respItemsById.size - 1, id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
+          }
         } else if (payload?.type === 'response.function_call_arguments.delta' && payload?.item_id) {
           const cur = respItemsById.get(payload.item_id) || { type: 'function_call', id: payload.item_id, call_id: payload.item_id, name: '', arguments: '' }
           cur.arguments = `${cur.arguments || ''}${payload.delta || ''}`
           respItemsById.set(payload.item_id, cur)
+          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
         } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
           respItemsById.set(payload.item.id, payload.item)
-        } else if (payload?.type === 'response.completed' && Array.isArray(payload?.response?.output)) {
+        } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
           respFinalOutput = payload.response.output
         }
         return
@@ -849,7 +973,12 @@ export async function streamTurnWithTools({
         if (sr) finishReason = String(sr)
         if (payload?.type === 'content_block_start' && payload?.content_block) {
           const idx = payload.index ?? anthBlocks.size
-          anthBlocks.set(idx, { ...payload.content_block, _json: '' })
+          const block = { ...payload.content_block, _json: '' }
+          anthBlocks.set(idx, block)
+          if (block.type === 'tool_use' && block.name) {
+            receivedPayload = true
+            onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: 0 })
+          }
         } else if (payload?.type === 'content_block_delta') {
           const idx = payload.index ?? 0
           const block = anthBlocks.get(idx)
@@ -863,6 +992,10 @@ export async function streamTurnWithTools({
             if (block) block.text = `${block.text || ''}${t}`
           } else if (payload?.delta?.type === 'input_json_delta' && block) {
             block._json = `${block._json || ''}${payload.delta.partial_json || ''}`
+            if (block.type === 'tool_use' && block.name) {
+              receivedPayload = true
+              onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: block._json.length })
+            }
           }
         } else if (payload?.type === 'content_block_stop') {
           const block = anthBlocks.get(payload.index)
@@ -888,6 +1021,15 @@ export async function streamTurnWithTools({
 
     const processLine = line => {
       if (line === '') { flush(); return }
+      if (line.startsWith(':')) {
+        keepaliveCount += 1
+        const elapsedMs = Date.now() - startedAt
+        onKeepalive?.({ count: keepaliveCount, elapsedMs })
+        if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
+          throw new Error('Üst akış uzun süredir yalnızca keepalive sinyali döndürüyor, içerik üretmiyor. Lütfen yeniden deneyin veya akıl yürütme seviyesini düşürün.')
+        }
+        return
+      }
       if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
     }
 
@@ -895,6 +1037,7 @@ export async function streamTurnWithTools({
       const { done, value } = await reader.read()
       if (done) break
       bumpIdle()
+      onActivity?.()
       let chunkText = decoder.decode(value, { stream: true })
       if (firstChunk) {
         firstChunk = false

@@ -534,7 +534,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('with attachment')
     const statusBox = env.doc.querySelector('[data-agy-supplier-status]')
     assert.ok(statusBox)
-    assert.match(statusBox.textContent, /görsel\/dosya eklerini iletemez/)
+    assert.match(statusBox.textContent, /Bazı ekler doğrudan sağlayıcıya iletilemiyor/)
     env.clickEl(statusBox.querySelector('[data-agy-supplier-close-status]'))
     assert.equal(env.doc.querySelector('[data-agy-supplier-status]'), null)
 
@@ -960,6 +960,57 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env.bridgeCalls[0].cwd, 'file:///c:/Routertest')
     assert.match(env.bridgeCalls[0].messages.at(-1).content, /c:\\Routertest\\app\.py/i)
 
+    env.cleanup()
+  })
+
+  it('supports multimodal data:image attachments, heartbeat keepalive status, disabled native send override, and floating stop anchor', async () => {
+    const env = createHarness()
+    const nativeSend = env.composer.appendChild(env.doc.createElement('button'))
+    nativeSend.setAttribute('data-testid', 'send-button')
+    nativeSend.disabled = true
+    const pic = env.composer.appendChild(env.doc.createElement('img'))
+    pic.setAttribute('src', 'data:image/png;base64,iVBORw0KGgo=')
+    env.editor.textContent = 'bu görseli yorumla'
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    assert.equal(env.composer.getAttribute('data-agy-supplier-override-send'), 'true')
+    const supSend = env.composer.querySelector('[data-agy-supplier-send]')
+    assert.ok(supSend, 'enabled supplier send button should replace disabled native send button')
+
+    env.clickEl(supSend)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.deepEqual(env.bridgeCalls[0].images, ['data:image/png;base64,iVBORw0KGgo='])
+
+    const reqId = env.bridgeCalls[0].requestId
+    assert.equal(env.sandbox.__agySupplierHost.heartbeat(reqId, 'convA', 'Üst akışa bağlandı (keepalive)'), true)
+    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /keepalive/)
+
+    const stopBtn = env.composer.querySelector('[data-agy-supplier-composer-stop]')
+    assert.ok(stopBtn, 'composer stop button should appear while generating')
+
+    env.sandbox.__agySupplierHost.complete(reqId, '- [x] Hazır\n***Tamam***', 'convA', 'thought')
+    assert.equal(env.sandbox.__agySupplierHost.error(reqId, 'late error', 'convA'), false)
+    assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
+    const html = env.doc.querySelector('.agy-supplier-body').innerHTML
+    assert.ok(html.includes('<strong><em>Tamam</em></strong>'))
+
+    // Escape key aborts pending request, and rightmost voice/mic button anchors Stop when Send is unmounted
+    nativeSend.remove()
+    const micBtn = env.composer.appendChild(env.doc.createElement('button'))
+    micBtn.setAttribute('aria-label', 'Microphone')
+    micBtn.appendChild(env.doc.createElement('svg'))
+    await env.sendText('ikinci tur')
+    assert.equal(micBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true')
+    env.panel.remove()
+    const keydown = env.listeners.doc.find(l => l.type === 'keydown').fn
+    let escPrevented = false
+    keydown({
+      key: 'Escape', isComposing: false, target: env.editor,
+      preventDefault: () => { escPrevented = true }, stopImmediatePropagation: () => {},
+    })
+    assert.equal(escPrevented, true)
+    assert.equal(env.bridgeCalls.at(-1).type, 'abort')
     env.cleanup()
   })
 })

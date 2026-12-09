@@ -1,5 +1,6 @@
-import { readFileSync, realpathSync, watch } from 'node:fs'
-import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { listAgentSessions } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
@@ -10,6 +11,19 @@ import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|chat_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|package\.json)$/i
+
+export function snapshotCoreFiles(dir = here) {
+  const out = {}
+  try {
+    for (const name of readdirSync(dir).sort()) {
+      if (!CORE_FILES.test(name)) continue
+      try {
+        out[name] = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex')
+      } catch {}
+    }
+  } catch {}
+  return JSON.stringify(out)
+}
 const isMain = (() => {
   try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)) }
   catch { return false }
@@ -26,30 +40,65 @@ export function parseWorkspaceUri(uriOrPath) {
 
 export const SIDE_PANEL_HTML = `<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sağlayıcı Kontrol Paneli</title><script src="/preload.js"></script><style>
-*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--background,#141414);color:var(--foreground,#eaeaea);font:12px/1.5 "Google Sans Flex",system-ui,"Microsoft YaHei UI",sans-serif}
-.card{border:1px solid var(--border,rgba(128,128,128,.24));border-radius:12px;padding:12px;margin-bottom:10px;background:var(--card,rgba(255,255,255,.03))}
-.head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-h1,h2{font-size:13px;margin:0;font-weight:600}.muted{color:var(--muted-foreground,#8d8d8d);font-size:11px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid var(--border,rgba(128,128,128,.12))}.row:last-child{border:0}
-.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:#8d8d8d;margin-right:6px;flex:none}.dot.ok{background:#22c55e}.dot.bad{background:#ef4444}.dot.warn{background:#f59e0b}
-code{font:11px ui-monospace,Consolas,monospace;color:var(--foreground,#eee);word-break:break-all}
-.err{color:#ef4444;margin-top:6px;white-space:pre-wrap;word-break:break-word;font-size:11px}
-.btn{appearance:none;border:1px solid var(--border,rgba(128,128,128,.3));background:var(--secondary,rgba(128,128,128,.12));color:var(--foreground,#eaeaea);border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer}
-.btn:hover{background:var(--secondary,rgba(128,128,128,.22))}.btn[disabled]{opacity:.55;cursor:default}.btn.active{border-color:#22c55e;color:#22c55e}
+:root{
+  color-scheme:light dark;
+  --ag-bg:var(--background,#f8fafc);
+  --ag-fg:var(--foreground,#0f172a);
+  --ag-muted:var(--muted-foreground,#64748b);
+  --ag-border:var(--border,color-mix(in srgb,var(--ag-fg) 10%,transparent));
+  --ag-surface:color-mix(in srgb,var(--ag-fg) 4%,transparent);
+  --ag-surface-hover:color-mix(in srgb,var(--ag-fg) 7.5%,transparent);
+  --ag-elevated:var(--card,var(--ag-bg));
+  --ag-ok:#16a34a;--ag-ok-fg:#15803d;
+  --ag-warn:#d97706;--ag-warn-fg:#b45309;
+  --ag-bad:#dc2626;--ag-bad-fg:#dc2626;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --ag-bg:var(--background,#111318);
+    --ag-fg:var(--foreground,#f1f5f9);
+    --ag-muted:var(--muted-foreground,#94a3b8);
+    --ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;
+  }
+}
+:root[data-theme="light"]{--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626}
+:root[data-theme="dark"]{--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171}
+*{box-sizing:border-box;margin:0;padding:0}
+body{padding:12px 14px 20px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Google Sans Flex",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.app{max-width:600px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--ag-border)}
+.brand{display:flex;align-items:center;gap:8px;min-width:0}
+h1{font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.01em}
+.conn{font-size:11px;line-height:18px;padding:0 7px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500}
+.conn.ok{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 12%,transparent)}
+.conn.bad{color:var(--ag-bad-fg);background:color-mix(in srgb,var(--ag-bad) 12%,transparent)}
+.sec{display:flex;flex-direction:column;gap:6px;padding-bottom:12px;border-bottom:1px solid var(--ag-border)}
+.sec:last-child{border-bottom:0;padding-bottom:0}
+.card{border:1px solid var(--ag-border);border-radius:12px;padding:12px;margin-bottom:10px;background:var(--ag-elevated)}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;margin-bottom:6px}
+h2{font-size:11.5px;line-height:16px;font-weight:600;color:var(--ag-muted)}
+.muted{color:var(--ag-muted);font-size:11px;line-height:16px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:4px 0;border-bottom:1px solid var(--ag-border)}.row:last-child{border:0}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:color-mix(in srgb,var(--ag-muted) 60%,transparent);margin-right:6px;flex:none}.dot.ok{background:var(--ag-ok)}.dot.bad{background:var(--ag-bad)}.dot.warn{background:var(--ag-warn)}
+code{font:11px ui-monospace,Consolas,monospace;color:var(--ag-fg);word-break:break-all}
+.err{margin-top:4px;padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--ag-bad) 9%,transparent);color:var(--ag-bad-fg);white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:17px}
+.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-fg);border-radius:6px;padding:3px 9px;font-size:11px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease}
+.btn:hover{background:var(--ag-surface-hover)}.btn[disabled]{opacity:.55;cursor:default}.btn.active{background:var(--ag-elevated);border-color:var(--ag-ok);color:var(--ag-ok-fg);font-weight:500}
 .btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 2px;cursor:pointer;text-align:left}
-.pill{position:relative;width:28px;height:16px;border-radius:999px;background:var(--secondary,rgba(128,128,128,.35));flex:none;transition:background .15s}
-.pill::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:transform .15s}
-.switch[aria-checked="true"] .pill{background:#22c55e}.switch[aria-checked="true"] .pill::after{transform:translateX(12px)}
-.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 2px 2px}
-.prov-title{font-size:11px;font-weight:600;color:var(--muted-foreground,#999);margin:8px 0 3px}
-.model-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border,rgba(128,128,128,.1))}.model-row:last-child{border:0}
+.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px;margin:0 -6px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
+.switch:hover{background:var(--ag-surface)}
+.pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 20%,transparent);flex:none;transition:background-color .18s ease}
+.pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+.switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
+.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
+.prov-title{font-size:11px;font-weight:500;color:var(--ag-muted);margin:6px 0 2px}
+.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--ag-border)}.model-row:last-child{border:0}
 .model-name{display:flex;align-items:center;min-width:0;flex:1}.model-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.badge{font-size:10px;color:var(--muted-foreground,#8d8d8d);white-space:nowrap}
-.sysbox{width:100%;min-height:94px;resize:vertical;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:8px;padding:8px;margin-top:4px;background:var(--background,#111);color:var(--foreground,#eaeaea);font:11.5px/1.45 ui-monospace,Consolas,monospace}
+.badge{font-size:11px;color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.sysbox{width:100%;min-height:94px;resize:vertical;border:1px solid var(--ag-border);border-radius:8px;padding:8px;margin-top:4px;background:var(--ag-bg);color:var(--ag-fg);font:11.5px/1.45 ui-monospace,Consolas,monospace}
 .sysbox:focus{outline:1px solid #8b5cf6;border-color:#8b5cf6}
 </style></head><body>
-<div class="card"><div class="head"><h1>Sağlayıcı Kontrol Paneli</h1><span id="ver" class="muted"></span></div><div id="statusMain" class="muted">Durum okunuyor…</div><div id="mixBox" style="margin-top:8px;border-top:1px solid var(--border,rgba(128,128,128,.16));padding-top:6px"></div></div>
+<div class="card"><div class="head"><div class="brand"><span id="connDot" class="dot"></span><h1>Sağlayıcı Kontrol Paneli</h1><span id="connBadge" class="conn">…</span></div><span id="ver" class="muted"></span></div><div id="statusMain" class="muted">Durum okunuyor…</div><div id="mixBox" style="margin-top:8px;border-top:1px solid var(--ag-border);padding-top:6px"></div></div>
 <div class="card"><div class="head"><h2>Ana Sistem Promptu</h2><div class="btns"><button id="saveSys" type="button" class="btn">Kaydet</button><button id="clearSys" type="button" class="btn">Varsayılana Dön</button></div></div><div class="muted">Boşsa varsayılan Antigravity sohbet kimliği gönderilir. Doldurulursa ana sistem promptu olarak doğrudan harici modele bu metin gider.</div><textarea id="sysPrompt" class="sysbox" placeholder="Örn: Sen Zanteres kurallarıyla çalışan kıdemli sistem geliştiricisisin..."></textarea><div id="sysNote" class="muted" style="margin-top:5px"></div></div>
 <div class="card"><div class="head"><h2>Model Sağlığı ve Hız Testi</h2><div class="btns"><button id="probeAll" type="button" class="btn">Tümünü Test Et</button><button id="resetHealth" type="button" class="btn">Beklemeyi Sıfırla</button></div></div><div id="probeNote" class="muted"></div><div id="healthList"></div></div>
 <div class="card"><div class="head"><h2>Son Alt Ajan Oturumları</h2></div><div id="sessionList" class="muted">Henüz oturum yok</div></div>
@@ -58,6 +107,19 @@ const token = new URLSearchParams(location.search).get('token') || ''
 let probing = false
 let promptDirty = false
 let promptInitialized = false
+function syncTheme() {
+  try {
+    const bg = getComputedStyle(document.body).backgroundColor
+    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+    if (!m) return
+    const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])].map(v => {
+      const c = v / 255
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+    })
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    document.documentElement.dataset.theme = lum < 0.4 ? 'dark' : 'light'
+  } catch {}
+}
 async function postApi(path, body) {
   const headers = { 'content-type': 'application/json' }
   if (token) headers['x-sidecar-token'] = token
@@ -163,10 +225,16 @@ function renderSessions(d) {
   box.replaceChildren(...nodes)
 }
 async function tick() {
+  syncTheme()
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     document.getElementById('ver').textContent = 'v' + (d.version || '')
     const ok = d.cdpState === 'ok'
+    const connDot = document.getElementById('connDot')
+    const connBadge = document.getElementById('connBadge')
+    connDot.className = 'dot ' + (ok ? 'ok' : 'bad')
+    connBadge.className = 'conn ' + (ok ? 'ok' : 'bad')
+    connBadge.textContent = d.cdpState || 'unknown'
     const mainNodes = [
       makeRow('Hata Ayıklama Portu', d.cdpState || 'unknown', ok ? 'ok' : 'bad'),
       makeRow('Bağlı Sayfa', d.installedPages ?? 0),
@@ -363,8 +431,31 @@ if (isMain) {
     }
   }
 
+  const initialCoreSnapshot = snapshotCoreFiles(here)
   let reloadTimer = null
+  let deferTimer = null
   let reloading = false
+  const triggerReloadWhenIdle = () => {
+    if (reloading) return
+    if ((injector.activeRequests?.() || 0) > 0) {
+      if (!deferTimer) {
+        deferTimer = setInterval(() => {
+          if (reloading) { clearInterval(deferTimer); deferTimer = null; return }
+          if ((injector.activeRequests?.() || 0) === 0) {
+            clearInterval(deferTimer)
+            deferTimer = null
+            triggerReloadWhenIdle()
+          }
+        }, 2000)
+        deferTimer.unref?.()
+      }
+      return
+    }
+    reloading = true
+    console.log('[agy-supplier] core file contents changed; restarting sidecar')
+    injector.stop()
+    setTimeout(() => process.exit(0), 200)
+  }
   try {
     const watcher = watch(here, (_eventType, filename) => {
       if (reloading) return
@@ -372,10 +463,8 @@ if (isMain) {
       clearTimeout(reloadTimer)
       reloadTimer = setTimeout(() => {
         if (reloading) return
-        reloading = true
-        console.log('[agy-supplier] files changed; restarting sidecar')
-        injector.stop()
-        setTimeout(() => process.exit(0), 200)
+        if (snapshotCoreFiles(here) === initialCoreSnapshot) return
+        triggerReloadWhenIdle()
       }, 300)
     })
     watcher.unref?.()

@@ -1,9 +1,12 @@
 (() => {
-  const VERSION = '1.6.10'
+  const VERSION = '1.7.5'
   if (globalThis.__agySupplier?.version === VERSION) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
   const MIX_KEY = 'agySupplierMixConfig'
+  const LAST_SELECTION_KEY = 'agySupplierLastSelection'
+  const MAX_ATTACH_IMAGES = 4
+  const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
     { value: 'off', label: 'Kapalı' },
     { value: 'web_readonly', label: 'Web + Salt Okunur' },
@@ -44,18 +47,45 @@
     const match = location.pathname.match(/\/c\/([a-zA-Z0-9_-]+)/)
     return match ? match[1] : location.pathname
   }
+  const isLandingRoute = (convId = conversationId()) => {
+    if (hasConversationView()) return false
+    const p = String(location.pathname || '')
+    if (/\/c\/([a-zA-Z0-9_-]+)/.test(p)) return false
+    return convId === '/' || convId === '' || /^\/(?:new|home)?\/?$/i.test(String(convId || ''))
+  }
   const selectionKeyFor = (convId = conversationId()) => `agySupplierSelection:${convId}`
   const historyKeyFor = (convId = conversationId()) => `agySupplierHistory:${convId}`
   const selectionKey = () => selectionKeyFor(conversationId())
   const historyKey = () => historyKeyFor(conversationId())
   const reasoningKey = ref => `agySupplierReasoning:${ref}`
-  const findTrigger = () => document.querySelector('[data-testid="model-selector-trigger"]')
-  const findComposer = () => document.querySelector('[data-testid="conversation-view"] [data-testid="agent-input-box"]')
+  const findComposer = anchor => (
+    anchor?.closest?.('[data-testid="agent-input-box"], .surface-composer-card')
+    || document.querySelector('[data-testid="conversation-view"] [data-testid="agent-input-box"]')
     || document.querySelector('[data-testid="agent-input-box"]')
+    || document.querySelector('[data-testid="conversation-view"] .surface-composer-card')
+    || document.querySelector('.surface-composer-card')
     || document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]')
-  const findEditor = () => findComposer()?.querySelector('[contenteditable="true"][data-lexical-editor="true"]') || document.querySelector('[contenteditable="true"][data-lexical-editor="true"]')
-  const candidateAnchors = () => [
-    findComposer(),
+  )
+  const findTrigger = anchor => (
+    findComposer(anchor)?.querySelector?.('[data-testid="model-selector-trigger"]')
+    || document.querySelector('[data-testid="model-selector-trigger"]')
+  )
+  const findEditor = anchor => {
+    const c = findComposer(anchor)
+    return c?.querySelector?.('[contenteditable="true"][data-lexical-editor="true"]')
+      || c?.querySelector?.('[contenteditable="true"]')
+      || c?.querySelector?.('textarea')
+      || document.querySelector('[contenteditable="true"][data-lexical-editor="true"]')
+      || null
+  }
+  const readEditorText = editor => {
+    if (!editor) return ''
+    if (String(editor.tagName || '').toUpperCase() === 'TEXTAREA') return String(editor.value || '')
+    return String(editor.innerText || editor.textContent || '')
+  }
+  const candidateAnchors = anchor => [
+    anchor,
+    findComposer(anchor),
     document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]'),
     document.querySelector('a[href="/customizations"]'),
     document.querySelector('#root')?.firstElementChild || document.querySelector('#root')?.children?.[0],
@@ -66,6 +96,10 @@
   const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
   const effortLabel = value => EFFORTS.find(option => option.value === (value || ''))?.label || 'Varsayılan'
+  const formatSeconds = ms => {
+    const sec = Math.max(0.1, Number(ms || 0) / 1000)
+    return sec >= 10 ? `${Math.round(sec)}sn` : `${sec.toFixed(1)}sn`
+  }
   const safeEscape = s => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&')
 
   function fiberValue(anchor, predicate) {
@@ -76,18 +110,26 @@
     }
     return null
   }
-  function nativeService() {
-    for (const anchor of candidateAnchors()) {
-      const found = fiberValue(anchor, value => typeof value.startCascade === 'function' && typeof value.sendUserCascadeMessage === 'function')
+  function nativeService(anchor) {
+    for (const a of candidateAnchors(anchor)) {
+      const found = fiberValue(a, value => typeof value.startCascade === 'function' && typeof value.sendUserCascadeMessage === 'function')
       if (found) return found
     }
+    try {
+      const fromAdapter = globalThis.__agyNativeAdapter?.service?.()
+      if (typeof fromAdapter?.startCascade === 'function') return fromAdapter
+    } catch {}
     return null
   }
-  function nativeRouter() {
-    for (const anchor of candidateAnchors()) {
-      const found = fiberValue(anchor, value => typeof value.navigate === 'function' && typeof value.buildRouteTree === 'function')
+  function nativeRouter(anchor) {
+    for (const a of candidateAnchors(anchor)) {
+      const found = fiberValue(a, value => typeof value.navigate === 'function' && typeof value.buildRouteTree === 'function')
       if (found) return found
     }
+    try {
+      const fromAdapter = globalThis.__agyNativeAdapter?.router?.()
+      if (typeof fromAdapter?.navigate === 'function') return fromAdapter
+    } catch {}
     return null
   }
   function normalizeFileUri(uri) {
@@ -331,8 +373,20 @@
   function loadSelection(convId = conversationId()) {
     try {
       const ref = localStorage.getItem(selectionKeyFor(convId))
-      if (!ref) return null
-      return modelByRef(ref) || { ref, label: ref.replace('::', ' / '), providerId: ref.split('::')[0], model: ref.split('::')[1] }
+      if (ref) {
+        const sep = ref.indexOf('::')
+        return modelByRef(ref) || {
+          ref,
+          label: sep >= 0 ? `${ref.slice(0, sep)} / ${ref.slice(sep + 2)}` : ref,
+          providerId: sep >= 0 ? ref.slice(0, sep) : '',
+          model: sep >= 0 ? ref.slice(sep + 2) : ref,
+        }
+      }
+      if (isLandingRoute(convId)) {
+        const sticky = localStorage.getItem(LAST_SELECTION_KEY)
+        if (sticky) return modelByRef(sticky) || null
+      }
+      return null
     } catch { return null }
   }
   function loadReasoning(ref) {
@@ -356,12 +410,18 @@
       state.reasoning = loadReasoning(selection?.ref)
     }
     try {
-      if (selection) localStorage.setItem(selectionKey(), selection.ref)
-      else localStorage.removeItem(selectionKey())
+      if (selection) {
+        localStorage.setItem(selectionKey(), selection.ref)
+        localStorage.setItem(LAST_SELECTION_KEY, selection.ref)
+      } else {
+        localStorage.removeItem(selectionKey())
+        localStorage.removeItem(LAST_SELECTION_KEY)
+      }
     } catch {}
     syncSelectionToBridge(conversationId(), selection ? selection.ref : '')
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function setReasoning(value) {
     const normalized = EFFORTS.some(option => option.value === value) ? value : ''
@@ -378,17 +438,22 @@
     } catch {}
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function clearSupplierSelection() {
     if (!state.selected && state.pendingReasoning === null) return
     state.selected = null
     state.reasoning = ''
     state.pendingReasoning = null
-    try { localStorage.removeItem(selectionKey()) } catch {}
+    try {
+      localStorage.removeItem(selectionKey())
+      localStorage.removeItem(LAST_SELECTION_KEY)
+    } catch {}
     syncSelectionToBridge(conversationId(), '')
     setTimeout(() => {
       applyTrigger()
       refreshMenu(true)
+      syncComposerGenerating()
     }, 0)
   }
   function convIdFromHistoryKey(key = historyKey()) {
@@ -448,9 +513,18 @@
   }
   function writeHistory(history, key = historyKey(), { skipBridge = false } = {}) {
     const sliced = Array.isArray(history) ? history.slice(-80) : []
-    try { localStorage.setItem(key, JSON.stringify(sliced)) } catch {}
+    const compact = sliced.map(turn => {
+      if (!turn || typeof turn !== 'object' || !Array.isArray(turn.images) || !turn.images.length) return turn
+      const { images, ...rest } = turn
+      return { ...rest, imageCount: images.length }
+    })
+    try {
+      localStorage.setItem(key, JSON.stringify(compact))
+    } catch {
+      try { localStorage.setItem(key, JSON.stringify(compact.slice(-20))) } catch {}
+    }
     if (!skipBridge) {
-      syncHistoryToBridge(convIdFromHistoryKey(key), sliced)
+      syncHistoryToBridge(convIdFromHistoryKey(key), compact)
     }
   }
   function loadMixConfigLocal() {
@@ -475,6 +549,7 @@
     try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next })) } catch {}
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function setChatToolsMode(mode) {
     if (!CHAT_TOOLS.some(t => t.value === mode)) return
@@ -492,65 +567,85 @@
       [data-agy-supplier-active="true"]{font-size:0!important;gap:0!important}
       [data-agy-supplier-active="true"] > *:not(.agy-supplier-selected-label){display:none!important}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"]){position:relative}
-      [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"])::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 1.5px var(--card,#141414);pointer-events:none}
-      .agy-supplier-selected-label{display:flex;align-items:center;gap:5px;min-width:0;max-width:240px;font-size:13px!important;line-height:18px!important}
-      .agy-supplier-selected-label b{width:7px;height:7px;border-radius:50%;background:#22c55e;flex:none;box-shadow:0 0 0 2px rgba(34,197,94,.18)}
+      [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"])::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#16a34a;border:1px solid var(--card,var(--background,#fff));pointer-events:none}
+      .agy-supplier-selected-label{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:260px;font-size:13px!important;line-height:18px!important;font-weight:500}
+      .agy-supplier-selected-label b{width:6px;height:6px;border-radius:50%;background:#16a34a;flex:none}
       .agy-supplier-selected-label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .agy-supplier-selected-label span::after{content:attr(data-agy-label)}
-      [data-agy-supplier-menu]{border-top:1px solid var(--border,rgba(128,128,128,.2));margin-top:4px;padding-top:4px;display:flex;flex-direction:column;gap:1px;min-height:0}
-      [data-agy-supplier-heading]{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 8px 2px;font-size:11px;line-height:16px;color:var(--muted-foreground,#888);font-weight:600}
-      [data-agy-supplier-heading] small{font-weight:400;opacity:.8}
-      [data-agy-supplier-mix-box]{display:flex;flex-direction:column;gap:3px;padding:4px 8px 6px;border-bottom:1px solid var(--border,rgba(128,128,128,.16));margin-bottom:2px}
-      [data-agy-supplier-mix-toggle]{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 6px;border-radius:6px;cursor:pointer;text-align:left}
-      [data-agy-supplier-mix-toggle]:hover{background:var(--secondary,rgba(128,128,128,.12))}
-      .agy-supplier-mix-info{display:flex;flex-direction:column;min-width:0;gap:1px}
-      .agy-supplier-mix-title{font-size:12px;line-height:16px;font-weight:500;color:var(--foreground,inherit)}
-      .agy-supplier-mix-note{font-size:10px;line-height:14px;color:var(--muted-foreground,#888);opacity:.85}
-      .agy-supplier-mix-pill{position:relative;width:28px;height:16px;border-radius:999px;background:var(--secondary,rgba(128,128,128,.35));flex:none;transition:background .15s}
-      .agy-supplier-mix-pill::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:transform .15s}
-      [data-agy-supplier-mix-toggle][aria-checked="true"] .agy-supplier-mix-pill{background:#22c55e}
-      [data-agy-supplier-mix-toggle][aria-checked="true"] .agy-supplier-mix-pill::after{transform:translateX(12px)}
-      [data-agy-supplier-tools-row]{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px 2px}
-      [data-agy-supplier-tools-row] > span{font-size:11px;color:var(--muted-foreground,#888);font-weight:600}
-      [data-agy-supplier-tools-seg]{display:flex;gap:2px;padding:2px;border-radius:6px;background:var(--secondary,rgba(128,128,128,.12))}
-      [data-agy-supplier-chat-tools]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#888);border-radius:4px;padding:2px 6px;font-size:10px;line-height:15px;cursor:pointer}
+      .agy-supplier-selected-label em{font-style:normal;font-weight:400;font-size:12px;color:var(--muted-foreground,#71717a);white-space:nowrap;flex:none}
+      .agy-supplier-selected-label em:not([data-agy-effort]){display:none}
+      .agy-supplier-selected-label em::after{content:attr(data-agy-effort)}
+      .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
+      [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
+      [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
+      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="Mesaj gönder"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="Mesaj gönder"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-hidden-anchor="true"]{display:none!important}
+      [data-agy-supplier-has-floating="true"]{position:relative}
+      .agy-supplier-composer-stop[data-agy-supplier-floating="true"],.agy-supplier-composer-send[data-agy-supplier-floating="true"]{position:absolute;right:10px;bottom:10px;z-index:20}
+      .agy-supplier-composer-stop,.agy-supplier-composer-send{appearance:none;width:30px;height:30px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
+      .agy-supplier-composer-stop:hover,.agy-supplier-composer-send:hover{opacity:.88}
+      .agy-supplier-composer-stop:active,.agy-supplier-composer-send:active{transform:scale(.95)}
+      .agy-supplier-composer-stop[disabled],.agy-supplier-composer-send[disabled]{opacity:.5;cursor:default}
+      .agy-supplier-composer-stop span{display:block;width:10px;height:10px;border-radius:2px;background:currentColor}
+      .agy-supplier-composer-send span{display:block;font-size:15px;line-height:1;font-weight:600}
+      .agy-supplier-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+      .agy-supplier-user-images{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:4px}
+      .agy-supplier-user-images img{max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--border,rgba(128,128,128,.22));object-fit:cover}
+      .agy-supplier-user-actions{display:flex;gap:4px;opacity:0;transition:opacity .14s ease}
+      .agy-supplier-user:hover .agy-supplier-user-actions,.agy-supplier-user:focus-within .agy-supplier-user-actions{opacity:1}
+      .agy-supplier-task{list-style:none;margin-left:-1.1em}
+      .agy-supplier-task input{margin-right:6px;vertical-align:middle;pointer-events:none}
+      [data-agy-supplier-heading]{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 8px 4px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);font-weight:500}
+      [data-agy-supplier-heading] small{font-size:11px;font-weight:400;font-variant-numeric:tabular-nums;opacity:.85}
+      [data-agy-supplier-mix-box]{display:flex;flex-direction:column;gap:4px;padding:0 0 8px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-bottom:4px}
+      [data-agy-supplier-menu] .agy-sup-mix-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:5px 8px;border-radius:7px;cursor:pointer;border:0!important;background:transparent;box-shadow:none!important;transition:background-color .15s ease}
+      [data-agy-supplier-menu] .agy-sup-mix-row:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      [data-agy-supplier-menu] .agy-sup-mix-copy{display:flex;flex-direction:column;min-width:0;flex:1;gap:1px;border:0!important;padding:0!important;margin:0!important;background:transparent!important;box-shadow:none!important;overflow:visible!important}
+      [data-agy-supplier-menu] .agy-sup-mix-title{font-size:12.5px;line-height:17px;font-weight:500;color:var(--foreground,inherit);border:0!important;padding:0!important;background:transparent!important;box-shadow:none!important;white-space:normal}
+      [data-agy-supplier-menu] .agy-sup-mix-note{font-size:11px;line-height:15px;color:var(--muted-foreground,#71717a);border:0!important;padding:0!important;background:transparent!important;box-shadow:none!important;white-space:normal;overflow:visible!important}
+      [data-agy-supplier-menu] .agy-sup-switch{appearance:none!important;position:relative;flex:none;width:30px!important;height:17px!important;min-width:30px!important;padding:0!important;margin:0!important;border:0!important;border-radius:999px!important;background:color-mix(in srgb,var(--foreground,#888) 20%,transparent)!important;box-shadow:none!important;cursor:pointer;transition:background-color .18s ease}
+      [data-agy-supplier-menu] .agy-sup-switch[aria-checked="true"]{background:#16a34a!important}
+      [data-agy-supplier-menu] .agy-sup-switch-thumb{position:absolute!important;top:2px!important;left:2px!important;width:13px!important;height:13px!important;border:0!important;border-radius:50%!important;background:#fff!important;box-shadow:0 1px 2px rgba(0,0,0,.22)!important;pointer-events:none;transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+      [data-agy-supplier-menu] .agy-sup-switch[aria-checked="true"] .agy-sup-switch-thumb{transform:translateX(13px)!important}
+      [data-agy-supplier-tools-row]{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 2px}
+      [data-agy-supplier-tools-row] > span{font-size:12px;line-height:17px;color:var(--foreground,inherit);font-weight:500;white-space:nowrap}
+      [data-agy-supplier-tools-seg]{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      [data-agy-supplier-chat-tools]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 7px;font-size:11px;line-height:15px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-chat-tools]:hover{color:var(--foreground,inherit)}
-      [data-agy-supplier-chat-tools][data-active]{background:var(--card,#222);color:#22c55e;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+      [data-agy-supplier-chat-tools][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
       .agy-supplier-tools{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.2));border-radius:8px;background:var(--secondary,rgba(128,128,128,.06));overflow:hidden}
-      .agy-supplier-tools summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#888);display:flex;align-items:center;gap:6px;user-select:none}
+      .agy-supplier-tools summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;gap:6px;user-select:none}
       .agy-supplier-tools summary::-webkit-details-marker{display:none}
       .agy-supplier-tools summary::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
       .agy-supplier-tools[open] summary::before{transform:rotate(90deg)}
-      .agy-supplier-tools-list{padding:4px 9px 7px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:3px;font-size:11px;line-height:16px;color:var(--muted-foreground,#999)}
+      .agy-supplier-tools-list{padding:4px 9px 7px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:3px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
       .agy-supplier-tool-item{display:flex;align-items:center;gap:6px}
-      .agy-supplier-tool-dot{width:6px;height:6px;border-radius:50%;flex:none;background:#f59e0b}
-      .agy-supplier-tool-dot[data-status="ok"]{background:#22c55e}
-      .agy-supplier-tool-dot[data-status="error"]{background:#ef4444}
-      [data-agy-supplier-group]{padding:1px 8px 1px;font-size:10px;line-height:16px;color:var(--muted-foreground,#888);opacity:.85;text-transform:uppercase;letter-spacing:.02em}
-      [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 5px;border-bottom:1px solid var(--border,rgba(128,128,128,.16));margin-bottom:3px}
-      [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#888)}
-      [data-agy-supplier-effort-head] span{font-weight:600;color:var(--foreground,inherit)}
-      [data-agy-supplier-effort-segment]{display:flex;gap:2px;padding:2px;border-radius:6px;background:var(--secondary,rgba(128,128,128,.12))}
-      [data-agy-supplier-effort]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#888);border-radius:4px;padding:2px 7px;font-size:11px;line-height:16px;cursor:pointer}
+      .agy-supplier-tool-dot{width:6px;height:6px;border-radius:50%;flex:none;background:#d97706}
+      .agy-supplier-tool-dot[data-status="ok"]{background:#16a34a}
+      .agy-supplier-tool-dot[data-status="error"]{background:#dc2626}
+      [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
+      [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
+      [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
+      [data-agy-supplier-effort-head] span{font-size:12px;font-weight:500;color:var(--foreground,inherit)}
+      [data-agy-supplier-effort-segment]{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      [data-agy-supplier-effort]{flex:1;appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 6px;font-size:11px;line-height:15px;cursor:pointer;text-align:center;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-effort]:hover{color:var(--foreground,inherit)}
-      [data-agy-supplier-effort][data-active]{background:var(--card,#222);color:var(--foreground,inherit);box-shadow:0 1px 2px rgba(0,0,0,.18)}
-      [data-agy-supplier-effort-note]{font-size:10px;line-height:15px;color:var(--muted-foreground,#888);opacity:.8}
-      [data-agy-supplier-effort-badge]{font-size:10px;line-height:16px;padding:0 4px;border-radius:4px;background:var(--secondary,rgba(128,128,128,.15));color:var(--muted-foreground,#888);flex:none}
+      [data-agy-supplier-effort][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+      [data-agy-supplier-effort-note]{font-size:10.5px;line-height:15px;color:var(--muted-foreground,#71717a);opacity:.85}
+      [data-agy-supplier-effort-badge]{font-size:10.5px;line-height:16px;padding:0 5px;border-radius:4px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent));color:var(--muted-foreground,#71717a);flex:none}
       [data-agy-supplier-suppress-native-check]{display:none!important}
-      [data-agy-supplier-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;cursor:pointer;font-size:13px;line-height:18px;outline:none}
-      [data-agy-supplier-item]:hover,[data-agy-supplier-item][data-active="true"]{background:var(--secondary,rgba(128,128,128,.12));color:var(--foreground,inherit)}
+      [data-agy-supplier-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;line-height:18px;outline:none;transition:background-color .12s ease}
+      [data-agy-supplier-item]:hover,[data-agy-supplier-item][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--foreground,inherit)}
       [data-agy-supplier-item] .model{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-      [data-agy-supplier-item] .tick{width:14px;text-align:center;color:#22c55e;font-weight:700}
-      [data-agy-supplier-item] .kind{font-size:10px;padding:0 5px;border:1px solid var(--border,rgba(128,128,128,.3));border-radius:4px;opacity:.65;flex:none}
-      [data-agy-supplier-empty]{padding:8px;font-size:12px;color:var(--muted-foreground,#888);line-height:18px}
+      [data-agy-supplier-item] .tick{width:14px;flex:none;text-align:center;color:var(--foreground,inherit);font-size:12px;font-weight:600}
+      [data-agy-supplier-menu] :is(button):focus-visible{outline:2px solid var(--ring,color-mix(in srgb,var(--foreground,#888) 45%,transparent));outline-offset:1px}
+      [data-agy-supplier-empty]{padding:8px;font-size:12px;color:var(--muted-foreground,#71717a);line-height:18px}
       [data-agy-supplier-hide-empty="true"]{display:none!important}
       [data-agy-supplier-thread]{width:min(100%,768px);margin:0 auto;display:flex;flex-direction:column;gap:12px;padding:16px 0 24px;flex-shrink:0}
       .agy-supplier-turn{width:100%;display:flex;flex-direction:column;gap:10px;padding-top:20px;flex-shrink:0}
-      .agy-supplier-user{display:flex;justify-content:flex-end}
-      .agy-supplier-user>div{max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
+      .agy-supplier-user>div:not(.agy-supplier-user-images):not(.agy-supplier-user-actions){max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
       .agy-supplier-assistant{max-width:min(100%,900px);display:flex;flex-direction:column;gap:7px}
-      .agy-supplier-meta{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted-foreground,#888);line-height:18px;flex-wrap:wrap}
-      .agy-supplier-meta b{color:#22c55e;font-size:12px}
+      .agy-supplier-meta{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted-foreground,#71717a);line-height:18px;flex-wrap:wrap}
+      .agy-supplier-meta b{color:var(--foreground,inherit);opacity:.75;font-size:11px}
       .agy-supplier-body{padding:2px 2px 0;font-size:14px;line-height:1.68;overflow-wrap:anywhere;user-select:text}
       .agy-supplier-body[data-error]{color:var(--error,#dc2626);white-space:pre-wrap}
       .agy-supplier-body p{margin:0 0 .55em}
@@ -560,36 +655,39 @@
       .agy-supplier-body ul,.agy-supplier-body ol{margin:.35em 0 .65em;padding-left:1.35em}
       .agy-supplier-body li{margin:.18em 0}
       .agy-supplier-body hr{border:0;border-top:1px solid var(--border,rgba(128,128,128,.28));margin:.75em 0}
-      .agy-supplier-body blockquote{margin:.45em 0;padding:.25em .75em;border-left:2px solid var(--border,rgba(128,128,128,.35));color:var(--muted-foreground,#999)}
+      .agy-supplier-body blockquote{margin:.45em 0;padding:.25em .75em;border-left:2px solid var(--border,rgba(128,128,128,.35));color:var(--muted-foreground,#71717a)}
       .agy-supplier-body table{border-collapse:collapse;margin:.55em 0;font-size:13px;width:auto;max-width:100%;display:block;overflow-x:auto}
       .agy-supplier-body th,.agy-supplier-body td{border:1px solid var(--border,rgba(128,128,128,.28));padding:5px 10px;text-align:left}
       .agy-supplier-body th{background:var(--secondary,rgba(128,128,128,.12));font-weight:600}
       .agy-supplier-body code{font-family:ui-monospace,Consolas,"SFMono-Regular",monospace;font-size:.9em;padding:.1em .3em;border-radius:3px;background:var(--secondary,rgba(128,128,128,.16))}
       .agy-supplier-codewrap{margin:.55em 0;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:8px;overflow:hidden;background:var(--secondary,rgba(128,128,128,.1))}
-      .agy-supplier-codehead{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:11px;color:var(--muted-foreground,#888);border-bottom:1px solid var(--border,rgba(128,128,128,.16));background:var(--secondary,rgba(128,128,128,.08))}
+      .agy-supplier-codehead{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:11px;color:var(--muted-foreground,#71717a);border-bottom:1px solid var(--border,rgba(128,128,128,.16));background:var(--secondary,rgba(128,128,128,.08))}
       .agy-supplier-body pre{margin:0;padding:9px 11px;overflow:auto;white-space:pre}
       .agy-supplier-body pre code{padding:0;background:none;font-size:12px;line-height:18px}
-      .agy-supplier-body a{color:var(--primary,#6ea8fe);text-decoration:underline}
+      .agy-supplier-body a{color:var(--primary,#2563eb);text-decoration:underline}
       .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap}
-      .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#888);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
+      .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
       .agy-supplier-action[disabled]{opacity:.55;cursor:default}
       .agy-supplier-thinking{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:8px;background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.1)) 55%,transparent);overflow:hidden}
-      .agy-supplier-thinking summary{cursor:pointer;list-style:none;padding:6px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#888);display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none}
+      .agy-supplier-thinking summary{cursor:pointer;list-style:none;padding:6px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none}
       .agy-supplier-thinking summary::-webkit-details-marker{display:none}
       .agy-supplier-thinking-label{display:flex;align-items:center;gap:6px}
       .agy-supplier-thinking-label::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
       .agy-supplier-thinking[open] .agy-supplier-thinking-label::before{transform:rotate(90deg)}
-      .agy-supplier-thinking .trace{max-height:260px;overflow:auto;padding:6px 9px 8px;font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted-foreground,#999);border-top:1px solid var(--border,rgba(128,128,128,.14))}
-      .agy-supplier-effort-note{font-size:10px;color:var(--muted-foreground,#888);opacity:.8}
+      .agy-supplier-thinking .trace{max-height:260px;overflow:auto;padding:6px 9px 8px;font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted-foreground,#71717a);border-top:1px solid var(--border,rgba(128,128,128,.14))}
+      .agy-supplier-effort-note{font-size:10px;color:var(--muted-foreground,#71717a);opacity:.85}
       .agy-supplier-caret{display:inline-block;width:6px;height:14px;margin-left:2px;vertical-align:-2px;background:currentColor;animation:agySupplierBlink 1s steps(2,end) infinite;opacity:.5}
-      [data-agy-supplier-status]{position:fixed;left:50%;bottom:152px;transform:translateX(-50%);z-index:80;max-width:min(540px,90vw);padding:9px 12px;border-radius:10px;border:1px solid var(--border,rgba(128,128,128,.28));background:var(--card,#1d1d1f);color:var(--foreground,#eee);font-size:12px;line-height:18px;box-shadow:0 8px 28px rgba(0,0,0,.25);display:flex;align-items:center;gap:8px}
-      [data-agy-supplier-status]::before{content:'';width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none}
-      [data-agy-supplier-status][data-error]::before{background:#ef4444}
+      [data-agy-supplier-status]{position:fixed;left:50%;bottom:152px;transform:translateX(-50%);z-index:80;max-width:min(540px,90vw);padding:9px 12px;border-radius:10px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#18181b);font-size:12px;line-height:18px;box-shadow:0 8px 24px rgba(0,0,0,.14);display:flex;align-items:center;gap:8px}
+      [data-agy-supplier-status]::before{content:'';width:7px;height:7px;border-radius:50%;background:#16a34a;flex:none}
+      [data-agy-supplier-status][data-error]::before{background:#dc2626}
       .agy-supplier-status-text{flex:1;min-width:0}
-      .agy-supplier-status-close{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#999);cursor:pointer;font-size:14px;line-height:1;padding:0 2px;flex:none}
-      .agy-supplier-status-close:hover{color:var(--foreground,#eee)}
+      .agy-supplier-status-close{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:14px;line-height:1;padding:0 2px;flex:none}
+      .agy-supplier-status-close:hover{color:var(--foreground,inherit)}
       @keyframes agySupplierBlink{50%{opacity:0}}
+      @media (prefers-reduced-motion: reduce){
+        [data-agy-supplier-menu] .agy-sup-mix-row,[data-agy-supplier-menu] .agy-sup-switch,[data-agy-supplier-menu] .agy-sup-switch-thumb,[data-agy-supplier-chat-tools],[data-agy-supplier-effort],[data-agy-supplier-item],.agy-supplier-tools summary::before,.agy-supplier-thinking-label::before,.agy-supplier-caret{transition:none!important;animation:none!important}
+      }
     `
     document.head.appendChild(style)
   }
@@ -643,13 +741,27 @@
       label.className = 'agy-supplier-selected-label'
       label.setAttribute('data-agy-ext-root', 'true')
       label.setAttribute('translate', 'no')
-      label.append(document.createElement('b'), document.createElement('span'))
+      const dot = document.createElement('b')
+      const nameSpan = document.createElement('span')
+      const effortEl = document.createElement('em')
+      const chevron = document.createElement('i')
+      chevron.className = 'agy-supplier-chevron'
+      chevron.setAttribute('aria-hidden', 'true')
+      label.append(dot, nameSpan, effortEl, chevron)
       trigger.appendChild(label)
     }
-    const labelText = selected.label + (state.reasoning ? ` · ${effortLabel(state.reasoning)}` : '')
+    const conciseLabel = (selected.providerName && selected.model && selected.providerName.toLowerCase() === selected.model.toLowerCase())
+      ? selected.model
+      : selected.label
     const labelSpan = label.querySelector('span')
     labelSpan.textContent = ''
-    labelSpan.setAttribute('data-agy-label', labelText)
+    labelSpan.setAttribute('data-agy-label', conciseLabel)
+    const effortEl = label.querySelector('em')
+    if (effortEl) {
+      effortEl.textContent = ''
+      if (state.reasoning) effortEl.setAttribute('data-agy-effort', effortLabel(state.reasoning))
+      else effortEl.removeAttribute('data-agy-effort')
+    }
     trigger.setAttribute('aria-label', `Select model, current: ${selected.label}${state.reasoning ? `, reasoning ${effortLabel(state.reasoning)}` : ''}`)
     trigger.setAttribute('title', `Sağlayıcı Modeli: ${selected.label} · Akıl Yürütme: ${effortLabel(state.reasoning)}`)
   }
@@ -666,19 +778,42 @@
     }
   }
 
+  function findMenuMount(panel) {
+    const nativeItem = [...panel.querySelectorAll('[role="menuitem"]:not([data-agy-supplier-item]), [role="menuitemradio"]:not([data-agy-supplier-item])')]
+      .find(el => !el.closest?.('[data-agy-supplier-menu]'))
+    for (let node = nativeItem?.parentElement; node && node !== panel; node = node.parentElement) {
+      const cls = String(node.className || '')
+      const ov = typeof getComputedStyle === 'function' ? getComputedStyle(node).overflowY : ''
+      if (/\boverflow-(?:y-)?auto\b|\boverflow-(?:y-)?scroll\b/.test(cls) || ov === 'auto' || ov === 'scroll') {
+        return { container: node, selfScroll: false }
+      }
+    }
+    const scrollBox = [...panel.querySelectorAll('[class*="overflow-y-auto"], [class*="overflow-auto"]')]
+      .find(el => !el.closest?.('[data-agy-supplier-menu]'))
+    if (scrollBox) return { container: scrollBox, selfScroll: false }
+    return { container: panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel, selfScroll: true }
+  }
+
   function refreshMenu(force = false) {
     const panel = document.querySelector('[data-testid="model-selector-panel"]')
     if (!panel) return
-    const scroll = panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel
+    const { container: scroll, selfScroll } = findMenuMount(panel)
     let section = panel.querySelector('[data-agy-supplier-menu]')
     const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
     const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig])
+    if (section && section.parentElement !== scroll) {
+      scroll.appendChild(section)
+    }
+    if (section) {
+      section.setAttribute('data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
+    }
     if (section && !force && section.getAttribute('data-signature') === signature) return
     if (!section) {
       section = document.createElement('div')
       section.setAttribute('data-agy-supplier-menu', '')
       section.setAttribute('data-agy-ext-root', 'true')
       section.setAttribute('translate', 'no')
+      section.setAttribute('data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
       scroll.appendChild(section)
     }
     section.setAttribute('data-signature', signature)
@@ -700,24 +835,31 @@
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
+      const row = document.createElement('div')
+      row.className = 'agy-sup-mix-row'
+      row.setAttribute('data-agy-supplier-mix-row', item.key)
+      const copy = document.createElement('div')
+      copy.className = 'agy-sup-mix-copy'
+      const t = document.createElement('div')
+      t.className = 'agy-sup-mix-title'
+      t.textContent = item.title
+      const n = document.createElement('div')
+      n.className = 'agy-sup-mix-note'
+      n.textContent = item.note
+      copy.append(t, n)
       const btn = document.createElement('button')
       btn.type = 'button'
+      btn.className = 'agy-sup-switch'
       btn.setAttribute('role', 'switch')
       btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+      btn.setAttribute('aria-label', item.title)
       btn.setAttribute('data-agy-supplier-mix-toggle', item.key)
-      const info = document.createElement('span')
-      info.className = 'agy-supplier-mix-info'
-      const t = document.createElement('span')
-      t.className = 'agy-supplier-mix-title'
-      t.textContent = item.title
-      const n = document.createElement('span')
-      n.className = 'agy-supplier-mix-note'
-      n.textContent = item.note
-      info.append(t, n)
-      const pill = document.createElement('span')
-      pill.className = 'agy-supplier-mix-pill'
-      btn.append(info, pill)
-      mixBox.appendChild(btn)
+      const thumb = document.createElement('span')
+      thumb.className = 'agy-sup-switch-thumb'
+      thumb.setAttribute('aria-hidden', 'true')
+      btn.appendChild(thumb)
+      row.append(copy, btn)
+      mixBox.appendChild(row)
     }
     const toolsRow = document.createElement('div')
     toolsRow.setAttribute('data-agy-supplier-tools-row', '')
@@ -736,7 +878,6 @@
     }
     toolsRow.append(toolsLabel, toolsSeg)
     mixBox.appendChild(toolsRow)
-    section.appendChild(mixBox)
 
     const effortRow = document.createElement('div')
     effortRow.setAttribute('data-agy-supplier-effort-row', '')
@@ -766,7 +907,8 @@
     note.setAttribute('data-agy-supplier-effort-note', '')
     note.textContent = 'Sağlayıcı protokolüne göre eşlenir; desteklenmiyorsa yok sayılabilir veya hata verebilir.'
     effortRow.append(segment, note)
-    section.appendChild(effortRow)
+    mixBox.appendChild(effortRow)
+    section.appendChild(mixBox)
 
     if (!state.catalog.length) {
       const empty = document.createElement('div')
@@ -783,29 +925,29 @@
       group.textContent = provider.name
       section.appendChild(group)
       for (const model of provider.models) {
+        const isActive = state.selected?.ref === model.ref
         const button = document.createElement('button')
         button.type = 'button'
         button.setAttribute('role', 'menuitem')
         button.setAttribute('data-agy-supplier-item', '')
         button.setAttribute('data-ref', model.ref)
-        if (state.selected?.ref === model.ref) button.setAttribute('data-active', 'true')
-        const tick = document.createElement('span')
-        tick.className = 'tick'
-        tick.textContent = state.selected?.ref === model.ref ? '✓' : ''
+        if (isActive) button.setAttribute('data-active', 'true')
         const text = document.createElement('span')
         text.className = 'model'
         text.textContent = model.model
         text.title = model.label
-        const kind = document.createElement('span')
-        kind.className = 'kind'
-        kind.textContent = provider.protocol === 'openai' ? 'OpenAI' : provider.protocol
-        button.append(tick, text, kind)
-        if (state.selected?.ref === model.ref) {
+        button.appendChild(text)
+        if (isActive) {
           const badge = document.createElement('span')
           badge.setAttribute('data-agy-supplier-effort-badge', '')
           badge.textContent = effortLabel(state.reasoning)
           button.appendChild(badge)
         }
+        const tick = document.createElement('span')
+        tick.className = 'tick'
+        tick.setAttribute('aria-hidden', 'true')
+        tick.textContent = isActive ? '✓' : ''
+        button.appendChild(tick)
         section.appendChild(button)
       }
     }
@@ -856,12 +998,14 @@
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
     work = work.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => {
       const safeLabel = escapeHtml(label)
+        .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
         .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
         .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
       return hold(`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`)
     })
     work = escapeHtml(work)
+      .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
       .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
@@ -990,7 +1134,13 @@
       if (bullet) {
         flushParagraph()
         if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul' }
-        html.push(`<li>${inlineMarkdown(bullet[1])}</li>`)
+        const task = bullet[1].match(/^\[([ xX])\]\s+(.+)$/)
+        if (task) {
+          const checked = task[1].toLowerCase() === 'x' ? ' checked' : ''
+          html.push(`<li class="agy-supplier-task"><input type="checkbox" disabled${checked}>${inlineMarkdown(task[2])}</li>`)
+        } else {
+          html.push(`<li>${inlineMarkdown(bullet[1])}</li>`)
+        }
         continue
       }
       const ordered = line.match(/^\s*\d+\.\s+(.+)$/)
@@ -1096,9 +1246,37 @@
     if (turn.pending) section.setAttribute('data-agy-supplier-pending', 'true')
     const user = document.createElement('div')
     user.className = 'agy-supplier-user'
-    const bubble = document.createElement('div')
-    bubble.textContent = turn.prompt
-    user.appendChild(bubble)
+    if (Array.isArray(turn.images) && turn.images.length) {
+      const imgWrap = document.createElement('div')
+      imgWrap.className = 'agy-supplier-user-images'
+      for (const src of turn.images) {
+        if (typeof src !== 'string' || !src.startsWith('data:image/')) continue
+        const img = document.createElement('img')
+        img.setAttribute('src', src)
+        img.setAttribute('alt', '')
+        imgWrap.appendChild(img)
+      }
+      if (imgWrap.children.length) user.appendChild(imgWrap)
+    } else if (turn.imageCount > 0) {
+      const tagImg = document.createElement('div')
+      tagImg.className = 'agy-supplier-effort-note'
+      tagImg.textContent = turn.imageCount > 1 ? `[Görsel] ×${turn.imageCount}` : '[Görsel]'
+      user.appendChild(tagImg)
+    }
+    if (turn.prompt) {
+      const bubble = document.createElement('div')
+      bubble.textContent = turn.prompt
+      user.appendChild(bubble)
+      const uActions = document.createElement('div')
+      uActions.className = 'agy-supplier-user-actions'
+      const copyUser = document.createElement('button')
+      copyUser.type = 'button'
+      copyUser.className = 'agy-supplier-action'
+      copyUser.setAttribute('data-agy-supplier-copy-user', turn.id)
+      copyUser.textContent = 'Kopyala'
+      uActions.appendChild(copyUser)
+      user.appendChild(uActions)
+    }
     const assistant = document.createElement('div')
     assistant.className = 'agy-supplier-assistant'
     const meta = document.createElement('div')
@@ -1112,6 +1290,12 @@
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
+    if (!turn.pending && turn.durationMs >= 200) {
+      const dur = document.createElement('span')
+      dur.className = 'agy-supplier-effort-note'
+      dur.textContent = `· ${formatSeconds(turn.durationMs)}`
+      meta.appendChild(dur)
+    }
     if (turn.effort) {
       const effort = document.createElement('span')
       effort.textContent = `· Akıl Yürütme: ${effortLabel(turn.effort)}`
@@ -1136,7 +1320,9 @@
       const summary = document.createElement('summary')
       const sLabel = document.createElement('span')
       sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = `Düşünme Süreci · ${String(turn.trace).length} karakter`
+      sLabel.textContent = turn.thinkMs >= 500
+        ? `Düşünme Süreci · ${formatSeconds(turn.thinkMs)} · ${String(turn.trace).length} karakter`
+        : `Düşünme Süreci · ${String(turn.trace).length} karakter`
       const copyTrace = document.createElement('button')
       copyTrace.type = 'button'
       copyTrace.className = 'agy-supplier-action'
@@ -1252,6 +1438,252 @@
     if (changed) writeHistory(history, key)
   }
 
+  function activePendingForConversation(convId = conversationId()) {
+    let found = ''
+    for (const id of state.pending) {
+      if ((state.requestConversations.get(id) || conversationId()) === convId) found = id
+    }
+    return found
+  }
+
+  function findSendButton(composer) {
+    if (!composer) return null
+    const explicit = composer.querySelector('[data-testid="send-button"]')
+    if (explicit) return explicit
+    for (const btn of composer.querySelectorAll('button')) {
+      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) continue
+      const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${btn.getAttribute('data-testid') || ''} ${btn.getAttribute('data-tooltip-id') || ''} ${btn.textContent || ''}`
+      if (/send|submit|gönder|gonder|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|attach|upload|stop|cancel|kayıt|ses|ekle|yükle|durdur|iptal|停止|取消/i.test(label)) {
+        return btn
+      }
+    }
+    return null
+  }
+
+  function hasComposerInput(composer) {
+    const ed = findEditor(composer)
+    if (readEditorText(ed).trim()) return true
+    try { if ((nativeInputBox(composer)?.getMediaAttachments?.()?.length || 0) > 0) return true } catch {}
+    return Boolean(composer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+  }
+
+  function clearHiddenAnchors(composer, keep = null) {
+    if (!composer) return
+    composer.querySelectorAll('[data-agy-supplier-hidden-anchor]').forEach(el => {
+      if (el !== keep) el.removeAttribute('data-agy-supplier-hidden-anchor')
+    })
+  }
+
+  function isButtonVisible(btn) {
+    if (!btn || btn.hidden) return false
+    if (btn.style?.display === 'none' || btn.getAttribute?.('aria-hidden') === 'true') return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(btn) : null
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const rect = btn.getBoundingClientRect()
+      if (rect && rect.width === 0 && rect.height === 0) return false
+    }
+    return true
+  }
+
+  function isReplaceableRightSlotButton(btn) {
+    if (!btn) return false
+    const testId = btn.getAttribute('data-testid') || ''
+    const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${testId}`
+    if (/send|submit|gönder|gonder|发送|傳送|gửi|送信|전송/i.test(label) && !/attach|upload|stop|cancel|durdur|iptal|停止|取消/i.test(label)) return true
+    if (/live|voice|talk|audio|dictat|speech|mic|ses|mikrofon|语音|实时|说话|通话|录音|麦克风/i.test(label)) return true
+    const text = (btn.textContent || '').replace(/\s+/g, '').trim()
+    if (!text && btn.querySelector?.('svg')) {
+      if (typeof btn.getBoundingClientRect === 'function') {
+        const r = btn.getBoundingClientRect()
+        if (!r || ((r.width === 0 && r.height === 0) || (r.width <= 48 && r.height <= 48))) return true
+      } else {
+        return true
+      }
+    }
+    return false
+  }
+
+  function findComposerActionAnchor(composer) {
+    if (!composer) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+    const sendBtn = findSendButton(composer)
+    if (sendBtn) {
+      let size = 0
+      if (!sendBtn.hasAttribute('data-agy-supplier-hidden-anchor') && typeof sendBtn.getBoundingClientRect === 'function') {
+        const r = sendBtn.getBoundingClientRect()
+        if (r && r.width >= 24 && r.width <= 38) size = Math.round(r.width)
+      }
+      return { anchor: sendBtn, hideAnchor: true, container: sendBtn.parentElement, size }
+    }
+
+    const prevAnchor = composer.querySelector('[data-agy-supplier-hidden-anchor="true"]')
+    if (prevAnchor && prevAnchor.parentElement && composer.contains(prevAnchor)) {
+      return { anchor: prevAnchor, hideAnchor: true, container: prevAnchor.parentElement, size: 0 }
+    }
+
+    const trigger = composer.querySelector('[data-testid="model-selector-trigger"]')
+    const editor = findEditor(composer)
+    const allBtns = [...composer.querySelectorAll('button')].filter(btn => {
+      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) return false
+      if (btn.closest?.('[data-agy-ext-root], [data-agy-supplier-menu]')) return false
+      if (editor?.contains?.(btn)) return false
+      if (trigger && (btn === trigger || trigger.contains?.(btn) || btn.contains?.(trigger))) return false
+      return isButtonVisible(btn)
+    })
+    if (!allBtns.length) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+
+    const trigRect = typeof trigger?.getBoundingClientRect === 'function' ? trigger.getBoundingClientRect() : null
+    const hasTrigLayout = Boolean(trigRect && trigRect.width > 0 && trigRect.height > 0)
+
+    let candidates = allBtns
+    if (trigger) {
+      const afterTrigger = allBtns.filter(btn => {
+        if (hasTrigLayout && typeof btn.getBoundingClientRect === 'function') {
+          const r = btn.getBoundingClientRect()
+          if (r && r.width > 0 && r.height > 0) {
+            const sameRow = Math.abs((r.top + r.height / 2) - (trigRect.top + trigRect.height / 2)) < 48
+            return sameRow && r.left >= trigRect.right - 4
+          }
+        }
+        if (typeof trigger.compareDocumentPosition === 'function') {
+          return Boolean(trigger.compareDocumentPosition(btn) & 4)
+        }
+        return true
+      })
+      if (afterTrigger.length) candidates = afterTrigger
+    }
+
+    let rightmost = candidates[candidates.length - 1]
+    let bestRight = -Infinity
+    let bestSize = 0
+    for (const btn of candidates) {
+      if (typeof btn.getBoundingClientRect === 'function') {
+        const r = btn.getBoundingClientRect()
+        if (r && r.width > 0 && r.height > 0 && r.right >= bestRight) {
+          bestRight = r.right
+          rightmost = btn
+          bestSize = (r.width >= 24 && r.width <= 38) ? Math.round(r.width) : 0
+        }
+      }
+    }
+
+    const hideAnchor = isReplaceableRightSlotButton(rightmost)
+    return { anchor: rightmost, hideAnchor, container: rightmost.parentElement, size: bestSize }
+  }
+
+  function mountComposerAction(composer, btn, slot) {
+    const { anchor, hideAnchor, container, size } = slot || {}
+    clearHiddenAnchors(composer, hideAnchor ? anchor : null)
+    if (size >= 24 && size <= 38) {
+      btn.style.width = `${size}px`
+      btn.style.height = `${size}px`
+    }
+    if (hideAnchor && anchor) anchor.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+    if (anchor?.parentElement) {
+      btn.removeAttribute('data-agy-supplier-floating')
+      composer.removeAttribute('data-agy-supplier-has-floating')
+      if (btn.parentElement !== anchor.parentElement || btn.previousSibling !== anchor) {
+        anchor.parentElement.insertBefore(btn, anchor.nextSibling || null)
+      }
+      return
+    }
+    if (container && container !== composer) {
+      btn.removeAttribute('data-agy-supplier-floating')
+      composer.removeAttribute('data-agy-supplier-has-floating')
+      if (btn.parentElement !== container) container.appendChild(btn)
+      return
+    }
+    btn.setAttribute('data-agy-supplier-floating', 'true')
+    composer.setAttribute('data-agy-supplier-has-floating', 'true')
+    if (btn.parentElement !== composer) composer.appendChild(btn)
+  }
+
+  function syncComposerGenerating() {
+    const activeId = activePendingForConversation()
+    const composers = [...document.querySelectorAll('[data-testid="agent-input-box"], .surface-composer-card')]
+      .filter((el, idx, arr) => !arr.some((other, j) => j !== idx && other.contains?.(el)))
+    const primary = findComposer()
+    for (const composer of composers) {
+      const existingStop = composer.querySelector('[data-agy-supplier-composer-stop]')
+      const existingSend = composer.querySelector('[data-agy-supplier-send]')
+      const isPrimary = !primary || composer === primary
+      if (activeId && isPrimary) {
+        composer.removeAttribute('data-agy-supplier-override-send')
+        existingSend?.remove()
+        composer.setAttribute('data-agy-supplier-generating', 'true')
+        let stopBtn = existingStop
+        if (!stopBtn) {
+          stopBtn = document.createElement('button')
+          stopBtn.type = 'button'
+          stopBtn.className = 'agy-supplier-composer-stop'
+          stopBtn.setAttribute('data-agy-ext-root', 'true')
+          stopBtn.setAttribute('translate', 'no')
+          stopBtn.setAttribute('aria-label', 'Durdur')
+          stopBtn.setAttribute('title', 'Üretimi durdur (Esc)')
+          const sq = document.createElement('span')
+          sq.setAttribute('aria-hidden', 'true')
+          stopBtn.appendChild(sq)
+        }
+        stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
+        mountComposerAction(composer, stopBtn, findComposerActionAnchor(composer))
+        continue
+      }
+      composer.removeAttribute('data-agy-supplier-generating')
+      existingStop?.remove()
+      const nativeSend = findSendButton(composer)
+      const nativeDisabled = Boolean(nativeSend && (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true'))
+      if (state.selected && isPrimary && nativeDisabled && hasComposerInput(composer)) {
+        composer.setAttribute('data-agy-supplier-override-send', 'true')
+        let supSend = existingSend
+        if (!supSend) {
+          supSend = document.createElement('button')
+          supSend.type = 'button'
+          supSend.className = 'agy-supplier-composer-send'
+          supSend.setAttribute('data-agy-supplier-send', 'true')
+          supSend.setAttribute('data-agy-ext-root', 'true')
+          supSend.setAttribute('translate', 'no')
+          supSend.setAttribute('aria-label', 'Mesaj gönder')
+          supSend.setAttribute('title', 'Harici modele gönder (Enter)')
+          const arrow = document.createElement('span')
+          arrow.setAttribute('aria-hidden', 'true')
+          arrow.textContent = '→'
+          supSend.appendChild(arrow)
+        }
+        mountComposerAction(composer, supSend, { anchor: nativeSend, hideAnchor: true, container: nativeSend?.parentElement, size: 0 })
+      } else {
+        composer.removeAttribute('data-agy-supplier-override-send')
+        composer.removeAttribute('data-agy-supplier-has-floating')
+        clearHiddenAnchors(composer)
+        existingSend?.remove()
+      }
+    }
+  }
+
+  function stopRequest(id, buttonEl = null) {
+    if (!id) return
+    const convId = state.requestConversations.get(id) || conversationId()
+    if (buttonEl) {
+      buttonEl.disabled = true
+      if (buttonEl.hasAttribute('data-agy-supplier-stop')) buttonEl.textContent = 'Durduruluyor…'
+    }
+    const turnStop = document.querySelector(`[data-agy-supplier-stop="${safeEscape(id)}"]`)
+    if (turnStop) {
+      turnStop.disabled = true
+      turnStop.textContent = 'Durduruluyor…'
+    }
+    const compStop = document.querySelector(`[data-agy-supplier-composer-stop="${safeEscape(id)}"]`)
+    if (compStop) compStop.disabled = true
+    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
+    if (!state.stopTimers.has(id)) {
+      const timer = setTimeout(() => {
+        state.stopTimers.delete(id)
+        if (state.pending.has(id)) hostApi.stopped(id, convId)
+      }, 2500)
+      timer.unref?.()
+      state.stopTimers.set(id, timer)
+    }
+  }
+
   function syncConversationChange() {
     if (state.creating) return false
     const current = conversationId()
@@ -1267,6 +1699,7 @@
     refreshMenu(true)
     syncNativeModelMarks()
     syncTurns()
+    syncComposerGenerating()
     return true
   }
 
@@ -1328,6 +1761,11 @@
     let diagInfo = {}
     let clearedByLexical = false
     try {
+      if (String(editor?.tagName || '').toUpperCase() === 'TEXTAREA') {
+        editor.value = ''
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }))
+        return
+      }
       let ibCtx = null
       for (const anchor of [editor, findComposer(), ...candidateAnchors()]) {
         if (!anchor) continue
@@ -1475,6 +1913,7 @@
     const timer = setTimeout(() => {
       state.watchdogs.delete(requestId)
       if (!state.pending.has(requestId)) return
+      try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId })) } catch {}
       hostApi.error(requestId, 'Sağlayıcı yanıtı uzun süre hareketsiz kaldı, otomatik durduruldu', convId)
     }, 300_000)
     timer.unref?.()
@@ -1597,18 +2036,112 @@
     return refs
   }
 
-  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [] } = {}) {
-    ensureSendGuard()
-    if (!prompt || !selected) return
-    if (state.pending.size >= 2 || state.creating) return
+  async function blobUrlToDataUrl(url) {
+    if (typeof fetch !== 'function' || typeof FileReader !== 'function') return ''
+    try {
+      const res = await fetch(url)
+      if (!res.ok) return ''
+      const blob = await res.blob()
+      if (!blob || blob.size <= 0 || blob.size > MAX_ATTACH_IMAGE_BYTES) return ''
+      if (!/^image\/(?:png|jpeg|jpg|webp|gif)$/i.test(blob.type || '')) return ''
+      return await new Promise(resolve => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => resolve('')
+        reader.readAsDataURL(blob)
+      })
+    } catch { return '' }
+  }
 
-    const composer = findComposer()
+  function nativeInputBox(composer) {
+    const fromFiber = fiberValue(composer || findComposer(), v => v?.inputBoxRef?.current)?.inputBoxRef?.current
+    if (fromFiber) return fromFiber
+    try { return globalThis.__agyNativeAdapter?.findComposer?.(composer)?.box || null } catch { return null }
+  }
+
+  function clearComposerAttachments(composer) {
+    try {
+      const box = nativeInputBox(composer)
+      if (typeof box?.setMediaAttachments === 'function') box.setMediaAttachments([])
+    } catch {}
+  }
+
+  async function extractComposerAttachments(composer) {
+    if (!composer) return { images: [], hasUnsupported: false }
+    const images = []
+    let hasUnsupported = false
+    try {
+      const nativeMedia = nativeInputBox(composer)?.getMediaAttachments?.()
+      if (Array.isArray(nativeMedia) && nativeMedia.length) {
+        for (const item of nativeMedia) {
+          const mime = String(item?.mimeType || item?.inlineData?.mimeType || '').toLowerCase()
+          const b64 = String(item?.inlineData?.data || item?.base64 || '').trim()
+          const directUrl = String(item?.dataUrl || item?.url || '').trim()
+          if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64) {
+            const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
+            const dataUrl = `data:${normMime};base64,${b64}`
+            if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
+            else hasUnsupported = true
+          } else if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
+            const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+            if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
+            else hasUnsupported = true
+          } else {
+            hasUnsupported = true
+          }
+        }
+        return { images, hasUnsupported }
+      }
+    } catch {}
+    const imgNodes = [...composer.querySelectorAll('img')]
+      .filter(img => !img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+    for (const img of imgNodes) {
+      const w = Number(img.width || 0)
+      const h = Number(img.height || 0)
+      if (w > 0 && w < 24 && h > 0 && h < 24) continue
+      const src = String(img.getAttribute('src') || '').trim()
+      if (!src) continue
+      if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(src)) {
+        const normalizedSrc = src.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+        if (images.length < MAX_ATTACH_IMAGES && normalizedSrc.length <= 5_600_000) images.push(normalizedSrc)
+        else hasUnsupported = true
+      } else if (src.startsWith('blob:')) {
+        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(src) : ''
+        if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
+        else hasUnsupported = true
+      } else {
+        hasUnsupported = true
+      }
+    }
+    const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
+      .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+    for (const chip of chipNodes) {
+      const insideImg = chip.querySelector?.('img')
+      if (!insideImg) hasUnsupported = true
+    }
+    return { images, hasUnsupported }
+  }
+
+  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [], composer: explicitComposer = null, images: presetImages = null } = {}) {
+    ensureSendGuard()
+    const composer = explicitComposer || findComposer()
+    const extracted = Array.isArray(presetImages)
+      ? { images: presetImages, hasUnsupported: false }
+      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], hasUnsupported: false })
+    const images = extracted.images
+    if ((!prompt && !images.length) || !selected) return
+    if (state.creating) return
+    if (state.pending.size >= 2) {
+      showLandingStatus('Devam eden birden fazla sağlayıcı isteği var; lütfen birinin bitmesini bekleyin veya durdurun.', true, { timeoutMs: 4000 })
+      return
+    }
+
     const activeMentions = Array.isArray(mentions) && mentions.length
       ? mentions
-      : (clearFromComposer ? extractMentionRefs(findEditor()) : [])
-    const hasAttachment = Boolean(clearFromComposer && composer?.querySelector('img, [data-testid*="attachment"], [data-testid*="file-chip"]'))
+      : (clearFromComposer ? extractMentionRefs(findEditor(composer)) : [])
+    const hasAttachment = extracted.hasUnsupported
     if (hasAttachment) {
-      showLandingStatus('Not: Doğrudan sağlayıcı bağlantısı şimdilik görsel/dosya eklerini iletemez, yalnızca metin gönderilir.', false, { timeoutMs: 4000 })
+      showLandingStatus('Not: Bazı ekler doğrudan sağlayıcıya iletilemiyor; yalnızca metin ve desteklenen görseller gönderilir.', false, { timeoutMs: 4000 })
     }
 
     const landing = !hasConversationView()
@@ -1617,66 +2150,84 @@
       return
     }
     state.creating = true
-    if (landing) {
-      showLandingStatus('Yeni sağlayıcı oturumu oluşturuluyor…', false, { timeoutMs: 0 })
-      try {
-        await createLandingConversation(prompt, selected.ref)
-        state.lastConversationId = conversationId()
-        showLandingStatus('Yeni oturuma geçildi, sağlayıcıya istek gönderiliyor…', false, { timeoutMs: 3000 })
-      } catch (error) {
-        state.creating = false
-        showLandingStatus(`Oturum oluşturulamadı: ${error?.message || error}`, true)
-        return
+    let targetConvId = conversationId()
+    try {
+      if (landing) {
+        showLandingStatus('Yeni sağlayıcı oturumu oluşturuluyor…', false, { timeoutMs: 0 })
+        try {
+          await createLandingConversation(prompt || '[Görsel]', selected.ref)
+          showLandingStatus('Yeni oturuma geçildi, sağlayıcıya istek gönderiliyor…', false, { timeoutMs: 3000 })
+        } catch (error) {
+          showLandingStatus(`Oturum oluşturulamadı: ${error?.message || error}`, true)
+          return
+        }
       }
-    }
-    if (clearFromComposer) {
-      const ed = findEditor()
-      if (ed) {
-        clearEditor(ed)
-        setTimeout(() => {
-          const retryEd = findEditor()
-          if (retryEd && (retryEd.innerText || '').trim() === prompt.trim()) clearEditor(retryEd)
-        }, 50)
+      if (clearFromComposer) {
+        const ed = findEditor(composer) || findEditor()
+        if (ed) {
+          clearEditor(ed)
+          setTimeout(() => {
+            const retryEd = findEditor(composer) || findEditor()
+            if (retryEd && readEditorText(retryEd).trim() && readEditorText(retryEd).trim() === prompt.trim()) clearEditor(retryEd)
+          }, 50)
+        }
+        if (images.length) clearComposerAttachments(composer)
       }
-    }
-    state.creating = false
-
-    const targetConvId = conversationId()
-    if (landing) {
-      const previous = readHistory('agySupplierHistory:/')
-      if (previous.length) writeHistory(previous, historyKeyFor(targetConvId))
-      try {
-        localStorage.removeItem('agySupplierHistory:/')
-        localStorage.removeItem('agySupplierSelection:/')
-        localStorage.setItem(selectionKeyFor(targetConvId), selected.ref)
-      } catch {}
-      syncSelectionToBridge(targetConvId, selected.ref)
+      targetConvId = conversationId()
+      if (landing) {
+        const previous = readHistory('agySupplierHistory:/')
+        if (previous.length) writeHistory(previous, historyKeyFor(targetConvId))
+        try {
+          localStorage.removeItem('agySupplierHistory:/')
+          localStorage.removeItem('agySupplierSelection:/')
+          localStorage.setItem(selectionKeyFor(targetConvId), selected.ref)
+          localStorage.setItem(LAST_SELECTION_KEY, selected.ref)
+        } catch {}
+        state.lastConversationId = targetConvId
+        state.selected = modelByRef(selected.ref) || selected
+        state.reasoning = reasoning
+        syncSelectionToBridge(targetConvId, selected.ref)
+        applyTrigger()
+        refreshMenu(true)
+      }
+    } finally {
+      state.creating = false
     }
 
     const nativeSnapshot = await nativeDialogMessages()
+    const key = historyKeyFor(targetConvId)
+    const history = readHistory(key)
+    if (!landing && nativeSnapshot.length === 0 && history.length === 0 && !isLandingRoute(targetConvId)) {
+      const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+      const svc = nativeService(composer)
+      if (title && typeof svc?.updateConversationAnnotations === 'function') {
+        try { void svc.updateConversationAnnotations([targetConvId], { title }, true) } catch {}
+      }
+    }
     const id = uid()
+    const now = Date.now()
     const turn = {
       id,
       prompt,
+      ...(images.length ? { images } : {}),
       label: selected.label,
       ref: selected.ref,
       effort: reasoning,
       trace: '',
       answer: '',
-      at: Date.now(),
+      at: now,
       nativeCountAtSend: nativeSnapshot.length,
       pending: true,
     }
-    const key = historyKeyFor(targetConvId)
-    const history = readHistory(key)
     history.push(turn)
     writeHistory(history, key)
 
     state.pending.add(id)
     state.requestConversations.set(id, targetConvId)
-    state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, lastWrite: Date.now() })
+    state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, startedAt: now, thinkStartAt: 0, lastWrite: now })
     touchWatchdog(id, targetConvId)
     renderTurn(turn, { live: true, convId: targetConvId })
+    syncComposerGenerating()
     if (!landing && !hasAttachment) clearLandingStatus()
 
     if (!ensureBindings()) {
@@ -1684,6 +2235,7 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
+      syncComposerGenerating()
       updateTurn(id, { pending: false, answer: '', error: 'Sağlayıcı köprüsü bağlı değil; sidecar enjeksiyonunun tamamlanması için Antigravity\'yi yeniden başlatın.' }, targetConvId)
       return
     }
@@ -1691,6 +2243,12 @@
     const mentionNote = activeMentions.length
       ? `\n\n[Eklenen @ Referansları]\n${activeMentions.map(m => `- ${m.label || '@ref'}: ${m.path}`).join('\n')}`
       : ''
+    const contextMessages = await collectContext(`${prompt}${mentionNote}`)
+    if (images.length && !prompt && !mentionNote) {
+      contextMessages.push({ role: 'user', content: '', images })
+    } else if (images.length && contextMessages.length) {
+      contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
+    }
     const payload = {
       type: 'complete',
       requestId: id,
@@ -1699,7 +2257,8 @@
       ref: selected.ref,
       reasoning,
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
-      messages: await collectContext(`${prompt}${mentionNote}`),
+      messages: contextMessages,
+      ...(images.length ? { images } : {}),
       system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
     }
     try {
@@ -1709,18 +2268,22 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
+      syncComposerGenerating()
       updateTurn(id, { pending: false, error: `Sağlayıcı köprüsü çağrılamadı: ${error?.message || error}` }, targetConvId)
     }
   }
 
-  async function submitCustom() {
-    const editor = findEditor()
+  async function submitCustom(composer = null) {
+    const activeComposer = composer || findComposer()
+    const editor = findEditor(activeComposer)
     const selected = state.selected
     if (!editor || !selected) return
-    const prompt = (editor.innerText || '').trim()
-    if (!prompt) return
+    const prompt = readEditorText(editor).trim()
+    const hasNativeMedia = (() => { try { return (nativeInputBox(activeComposer)?.getMediaAttachments?.()?.length || 0) > 0 } catch { return false } })()
+    const hasImg = hasNativeMedia || Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+    if (!prompt && !hasImg) return
     const mentions = extractMentionRefs(editor)
-    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, mentions })
+    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, mentions, composer: activeComposer })
   }
 
   async function copyTextWithFallback(text) {
@@ -1778,6 +2341,9 @@
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
+      if (live.thinkStartAt && !live.turn.thinkMs) {
+        live.turn.thinkMs = Math.max(1, Date.now() - live.thinkStartAt)
+      }
       live.turn.answer = `${live.turn.answer || ''}${text || ''}`
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
@@ -1804,6 +2370,7 @@
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
+      if (!live.thinkStartAt) live.thinkStartAt = Date.now()
       live.turn.trace = `${live.turn.trace || ''}${text}`
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
@@ -1905,43 +2472,78 @@
       }
       return true
     },
+    heartbeat(requestId, convId, statusText = '') {
+      if (!state.pending.has(requestId)) return false
+      const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
+      touchWatchdog(requestId, targetConvId)
+      if (statusText && targetConvId === conversationId()) {
+        const live = state.liveTurns.get(requestId)
+        if (live && !live.turn.answer) {
+          const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
+          if (body) {
+            body.textContent = statusText
+            const caret = document.createElement('span')
+            caret.className = 'agy-supplier-caret'
+            body.appendChild(caret)
+          }
+        }
+      }
+      return true
+    },
     complete(requestId, text, convId, trace) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { answer: text || '', pending: false, error: null, stopped: false }
+      const now = Date.now()
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - storedAt) }
       if (trace) patch.trace = trace
       else if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     stopped(requestId, convId) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: null, stopped: true }
+      const now = Date.now()
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - storedAt) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     error(requestId, message, convId) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: String(message || 'Sağlayıcı çağrısı başarısız'), stopped: false }
+      const now = Date.now()
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { pending: false, error: String(message || 'Sağlayıcı çağrısı başarısız'), stopped: false, durationMs: Math.max(0, now - storedAt) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     setMixConfig(cfg) {
@@ -2006,6 +2608,7 @@
       state.diskSyncTimers.clear()
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('input', onInput, true)
       window.removeEventListener?.('keydown', onKeyDown, true)
       window.removeEventListener('click', onClick, true)
       if (activeSendGuard) {
@@ -2031,7 +2634,19 @@
       document.querySelectorAll('[data-agy-supplier-hide-empty]').forEach(el => {
         el.removeAttribute('data-agy-supplier-hide-empty')
       })
-      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],#agy-supplier-style').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-generating]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-generating')
+      })
+      document.querySelectorAll('[data-agy-supplier-override-send]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-override-send')
+      })
+      document.querySelectorAll('[data-agy-supplier-hidden-anchor]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-hidden-anchor')
+      })
+      document.querySelectorAll('[data-agy-supplier-has-floating]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-has-floating')
+      })
+      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
     },
@@ -2136,17 +2751,37 @@
       clearSupplierSelection()
       return
     }
+    if (
+      event.key === 'Escape'
+      && !event.defaultPrevented
+      && !event.isComposing
+      && event.keyCode !== 229
+      && !isOpenListbox()
+      && !isInlineMessageEdit(event.target)
+      && !document.querySelector('[data-testid="model-selector-panel"], [role="dialog"], [role="menu"], [aria-modal="true"]')
+    ) {
+      const tag = String(event.target?.tagName || '').toUpperCase()
+      const inOtherInput = (tag === 'INPUT' || tag === 'TEXTAREA') && !findComposer(event.target)?.contains(event.target)
+      const activeId = inOtherInput ? '' : activePendingForConversation()
+      if (activeId) {
+        handledKeyEvents.add(event)
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        stopRequest(activeId)
+        return
+      }
+    }
     if (event.key !== 'Enter') return
     if (event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229 || event.key === 'Process') return
     if (isOpenListbox() || isInlineMessageEdit(event.target)) return
     if (isSendWithModEnterEnabled() && !(event.ctrlKey || event.metaKey)) return
-    const comp = findComposer()
+    const comp = findComposer(event.target)
     if (!state.selected || !comp?.contains(event.target)) return
     if (!hasConversationView() && !canCreateConversation()) return
     handledKeyEvents.add(event)
     event.preventDefault()
     event.stopImmediatePropagation()
-    void submitCustom()
+    void submitCustom(comp)
   }
 
   function onClick(event) {
@@ -2157,22 +2792,35 @@
       clearLandingStatus()
       return
     }
+    const composerSend = event.target.closest?.('[data-agy-supplier-send]')
+    if (composerSend) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      void submitCustom(findComposer(composerSend))
+      return
+    }
+    const composerStop = event.target.closest?.('[data-agy-supplier-composer-stop]')
+    if (composerStop) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      stopRequest(composerStop.getAttribute('data-agy-supplier-composer-stop'), composerStop)
+      return
+    }
     const stop = event.target.closest?.('[data-agy-supplier-stop]')
     if (stop) {
       event.preventDefault()
       event.stopImmediatePropagation()
-      const id = stop.getAttribute('data-agy-supplier-stop')
-      const convId = state.requestConversations.get(id) || conversationId()
-      stop.disabled = true
-      stop.textContent = 'Durduruluyor…'
-      try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
-      if (!state.stopTimers.has(id)) {
-        const timer = setTimeout(() => {
-          state.stopTimers.delete(id)
-          if (state.pending.has(id)) hostApi.stopped(id, convId)
-        }, 2500)
-        timer.unref?.()
-        state.stopTimers.set(id, timer)
+      stopRequest(stop.getAttribute('data-agy-supplier-stop'), stop)
+      return
+    }
+    const copyUser = event.target.closest?.('[data-agy-supplier-copy-user]')
+    if (copyUser) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const id = copyUser.getAttribute('data-agy-supplier-copy-user')
+      const turn = readHistory().find(item => item.id === id)
+      if (turn?.prompt) {
+        void copyTextWithFallback(turn.prompt).then(ok => flashButtonLabel(copyUser, 'Kopyalandı', 'Kopyalanamadı', 'Kopyala', ok))
       }
       return
     }
@@ -2216,10 +2864,10 @@
       event.stopImmediatePropagation()
       const id = retry.getAttribute('data-agy-supplier-retry')
       const turn = readHistory().find(item => item.id === id)
-      if (turn?.prompt) {
+      if (turn && (turn.prompt || turn.images?.length)) {
         const model = modelByRef(turn.ref) || state.selected || { ref: turn.ref, label: turn.label }
         const effort = turn.effort ?? state.reasoning ?? ''
-        void dispatchPrompt(turn.prompt, model, effort, { clearFromComposer: false })
+        void dispatchPrompt(turn.prompt || '', model, effort, { clearFromComposer: false, images: turn.images || [] })
       }
       return
     }
@@ -2235,11 +2883,11 @@
       syncTurns()
       return
     }
-    const mixToggle = event.target.closest?.('[data-agy-supplier-mix-toggle]')
+    const mixToggle = event.target.closest?.('[data-agy-supplier-mix-toggle]') || event.target.closest?.('[data-agy-supplier-mix-row]')
     if (mixToggle) {
       event.preventDefault()
       event.stopImmediatePropagation()
-      toggleMixConfig(mixToggle.getAttribute('data-agy-supplier-mix-toggle'))
+      toggleMixConfig(mixToggle.getAttribute('data-agy-supplier-mix-toggle') || mixToggle.getAttribute('data-agy-supplier-mix-row'))
       return
     }
     const chatToolsBtn = event.target.closest?.('[data-agy-supplier-chat-tools]')
@@ -2269,14 +2917,23 @@
     }
     if (!state.selected) return
     const button = event.target.closest?.('button')
-    if (!button || !findComposer()?.contains(button)) return
-    const label = `${button.getAttribute('aria-label') || ''} ${button.getAttribute('data-agy-original-aria-label') || ''} ${button.title || ''} ${button.getAttribute('data-testid') || ''} ${button.getAttribute('data-tooltip-id') || ''} ${button.textContent || ''}`
-    if ((/send|submit|gönder|gonder|发送/i.test(label) || button.type === 'submit') && !/record|voice|attach|upload|stop|cancel|kayıt|ses|ekle|yükle|durdur|iptal/i.test(label)) {
+    const composer = findComposer(button || event.target)
+    if (!button || !composer?.contains(button)) return
+    const testId = button.getAttribute('data-testid') || ''
+    if (button.hasAttribute('data-agy-supplier-composer-stop') || /cancel|stop|voice|record|attach/i.test(testId)) return
+    const isExplicitSend = testId === 'send-button' || button.getAttribute('type') === 'submit'
+    const label = `${button.getAttribute('aria-label') || ''} ${button.getAttribute('data-agy-original-aria-label') || ''} ${button.title || ''} ${testId} ${button.getAttribute('data-tooltip-id') || ''} ${button.textContent || ''}`
+    if (isExplicitSend || (/send|submit|gönder|gonder|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|mic|dictat|attach|upload|stop|cancel|feedback|queue|schedule|retry|kayıt|ses|ekle|yükle|durdur|iptal|停止|取消/i.test(label))) {
       if (!hasConversationView() && !canCreateConversation()) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      void submitCustom()
+      void submitCustom(composer)
     }
+  }
+
+  function onInput(event) {
+    if (!state.selected) return
+    if (findComposer(event.target)?.contains?.(event.target)) syncComposerGenerating()
   }
 
   function onPopState() {
@@ -2292,22 +2949,31 @@
     refreshMenu(false)
     syncNativeModelMarks()
     syncTurns()
+    syncComposerGenerating()
   }
 
   window.addEventListener?.('keydown', onKeyDown, true)
   document.addEventListener('keydown', onKeyDown, true)
+  document.addEventListener('input', onInput, true)
   window.addEventListener('click', onClick, true)
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false
   let turnsScheduled = false
+  let composerScheduled = false
   const scheduleTurnsSync = () => {
     if (turnsScheduled) return
     turnsScheduled = true
     setTimeout(() => { turnsScheduled = false; syncTurns() }, 40)
   }
+  const scheduleComposerSync = () => {
+    if (composerScheduled) return
+    composerScheduled = true
+    setTimeout(() => { composerScheduled = false; syncComposerGenerating() }, 30)
+  }
   state.observers.push(new MutationObserver(() => {
     ensureSendGuard()
     syncConversationChange()
+    if (activePendingForConversation() || state.selected) scheduleComposerSync()
     const view = document.querySelector('[data-testid="conversation-view"]')
     if (view) {
       const current = conversationId()
@@ -2337,6 +3003,7 @@
     delta: (id, text, convId) => hostApi.delta(id, text, convId),
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
+    heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
     stopped: (id, convId) => hostApi.stopped(id, convId),
     complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
     error: (id, message, convId) => hostApi.error(id, message, convId),

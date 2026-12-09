@@ -6,11 +6,13 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
   buildRequestBody,
+  cleanImages,
   endpointFor,
   extractDelta,
   extractError,
   extractReasoning,
   findModel,
+  formatProtocolMessages,
   loadCatalog,
   normalizeMessages,
   publicCatalog,
@@ -373,5 +375,88 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     })
     assert.equal(gem.reasoning, 'gp')
     assert.deepEqual(gem.toolCalls, [{ id: 'gem_fc_0', name: 'web_search', arguments: { query: 'gem' } }])
+  })
+
+  it('validates and formats multimodal data:image attachments across all 4 protocols via cleanImages & formatProtocolMessages', () => {
+    const validPng = 'data:image/png;base64,iVBORw0KGgo='
+    const validJpg = 'data:image/jpg;base64,/9j/4AAQ'
+    const cleaned = cleanImages([
+      validPng,
+      { dataUrl: validJpg },
+      'https://example.com/blocked.png',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      'data:image/png;base64,!!!invalid!!!',
+    ])
+    assert.equal(cleaned.length, 2)
+    assert.equal(cleaned[0].mimeType, 'image/png')
+    assert.equal(cleaned[1].mimeType, 'image/jpeg')
+
+    const msgs = [{ role: 'user', content: 'describe', images: [validPng] }]
+    const oai = formatProtocolMessages(msgs, 'openai')
+    assert.deepEqual(oai[0].content, [
+      { type: 'text', text: 'describe' },
+      { type: 'image_url', image_url: { url: validPng } },
+    ])
+    const resp = formatProtocolMessages(msgs, 'openai-responses')
+    assert.deepEqual(resp[0].content, [
+      { type: 'input_text', text: 'describe' },
+      { type: 'input_image', image_url: validPng },
+    ])
+    const anth = formatProtocolMessages(msgs, 'anthropic')
+    assert.deepEqual(anth[0].content, [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      { type: 'text', text: 'describe' },
+    ])
+    const gem = formatProtocolMessages(msgs, 'gemini')
+    assert.deepEqual(gem[0].parts, [
+      { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } },
+      { text: 'describe' },
+    ])
+  })
+
+  it('invokes onToolDelta, onConnected, onKeepalive and aborts when keepaliveTimeoutMs elapses without payload', async () => {
+    const toolDef = [{ name: 'read_file', description: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }]
+    const deltas = []
+    let connected = false
+    let keepalives = 0
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(': keepalive\n\n')
+      res.write('data: {"choices":[{"delta":{"thinking":"reasoning step","tool_calls":[{"index":0,"id":"t1","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.js\\"}"}}]}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: toolDef,
+      providers: mkProviders('openai'),
+      onConnected: () => { connected = true },
+      onKeepalive: ({ count }) => { keepalives = count },
+      onToolDelta: info => deltas.push(info),
+    })
+    assert.equal(connected, true)
+    assert.equal(keepalives, 1)
+    assert.equal(res.reasoning, 'reasoning step')
+    assert.ok(deltas.some(d => d.name === 'read_file' && d.argsChars > 0))
+
+    handler = (_req, res2) => {
+      res2.writeHead(200, { 'content-type': 'text/event-stream' })
+      res2.write(': keepalive 1\n\n')
+      setTimeout(() => {
+        if (!res2.writableEnded) {
+          res2.write(': keepalive 2\n\n')
+          res2.end()
+        }
+      }, 30)
+    }
+    await assert.rejects(
+      () => streamCompletion({
+        ref: 'p1::m1',
+        messages: [{ role: 'user', content: 'hi' }],
+        providers: mkProviders('openai'),
+        keepaliveTimeoutMs: 10,
+      }),
+      /keepalive/i,
+    )
   })
 })
