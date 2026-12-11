@@ -591,7 +591,7 @@ export function createSupplierInjector({
         const maxToolTurns = clampInt(
           payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
           1,
-          60,
+          150,
           DEFAULT_CHAT_TOOL_TURNS,
         )
         const streamIdleMs = Math.min(240_000, chatTimeoutMs)

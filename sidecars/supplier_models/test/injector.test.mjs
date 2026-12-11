@@ -393,6 +393,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(SIDE_PANEL_HTML.includes('.innerHTML'), false)
     assert.ok(SIDE_PANEL_HTML.includes('textContent'))
     assert.ok(SIDE_PANEL_HTML.includes('lastRequest?.error'))
+    const inlineScript = SIDE_PANEL_HTML.split('<script>')[1].split('</script>')[0]
+    assert.doesNotThrow(() => new Function(inlineScript))
   })
 
   it('persists setMixConfig from CDP bridge and exposes it in injector.status()', async () => {

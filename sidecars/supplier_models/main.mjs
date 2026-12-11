@@ -110,9 +110,9 @@ let promptInitialized = false
 function syncTheme() {
   try {
     const bg = getComputedStyle(document.body).backgroundColor
-    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
-    if (!m) return
-    const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])].map(v => {
+    const m = String(bg || '').match(/[0-9]+/g)
+    if (!m || m.length < 3) return
+    const [r, g, b] = [Number(m[0]), Number(m[1]), Number(m[2])].map(v => {
       const c = v / 255
       return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
     })
@@ -260,7 +260,9 @@ async function tick() {
       makeSegmentRow('chatMaxToolTurns', 'Maksimum Araç Adımı', 'Tek yanıt içindeki en fazla araç turu sayısı', [
         [15, '15 Adım'],
         [30, '30 Adım'],
-        [50, '50 Adım'],
+        [60, '60 Adım'],
+        [100, '100 Adım'],
+        [150, '150 Adım'],
       ], mix.chatMaxToolTurns || 30),
       makeSegmentRow('chatTimeoutSec', 'Yanıt Zaman Aşımı', 'Toplam çalışma süresi üst limiti', [
         [300, '5 dk'],
