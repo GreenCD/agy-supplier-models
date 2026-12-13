@@ -253,6 +253,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
     localStorage,
     CSS: { escape: s => String(s) },
     atob: globalThis.atob,
+    btoa: globalThis.btoa,
     TextDecoder: globalThis.TextDecoder,
     URL: globalThis.URL,
     URLSearchParams: globalThis.URLSearchParams,
@@ -1012,5 +1013,57 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(escPrevented, true)
     assert.equal(env.bridgeCalls.at(-1).type, 'abort')
     env.cleanup()
+  })
+
+  it('extracts Antigravity MediaSchema Uint8Array payload images on Ctrl+V paste and persists Akıl Yürütme choice across reloads', async () => {
+    const clearCalls = []
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const env = createHarness()
+    const origFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...origFiber.memoizedProps.value,
+          inputBoxRef: {
+            current: {
+              getMediaAttachments: () => [{
+                mimeType: 'image/png',
+                payload: { case: 'inlineData', value: pngBytes },
+              }],
+              setMediaAttachments: val => { clearCalls.push(val) },
+            },
+          },
+        },
+      },
+      return: null,
+    }
+
+    // 1. Set Akıl Yürütme to 'high' before model selection -> persists in localStorage and survives route/native switch
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-effort="high"]'))
+    assert.equal(env.localStorage.getItem('agySupplierLastReasoning'), 'high')
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    assert.equal(env.sandbox.__agySupplier.state().reasoning, 'high')
+
+    // Send pasted image without DOM <img> (pure native MediaSchema attachment)
+    await env.sendText('bu ekranı yorumla')
+    assert.equal(env.bridgeCalls.length, 1)
+    const expectedB64 = Buffer.from(pngBytes).toString('base64')
+    assert.deepEqual(env.bridgeCalls[0].images, [`data:image/png;base64,${expectedB64}`])
+    assert.equal(JSON.stringify(clearCalls), '[[]]')
+
+    // Dispose and reinstall with same localStorage -> Akıl Yürütme stays 'high' instead of resetting to Varsayılan
+    const savedEntries = {}
+    for (const k of ['agySupplierLastReasoning', 'agySupplierSelection:convA', 'agySupplierReasoning:p1::glm-5.3']) {
+      const v = env.localStorage.getItem(k)
+      if (v !== null) savedEntries[k] = v
+    }
+    env.cleanup()
+
+    const env2 = createHarness({ seedLocalStorage: savedEntries })
+    assert.equal(env2.sandbox.__agySupplier.state().reasoning, 'high')
+    assert.equal(env2.sandbox.__agySupplier.state().pendingReasoning, 'high')
+    env2.cleanup()
   })
 })

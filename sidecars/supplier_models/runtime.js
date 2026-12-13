@@ -5,6 +5,7 @@
 
   const MIX_KEY = 'agySupplierMixConfig'
   const LAST_SELECTION_KEY = 'agySupplierLastSelection'
+  const LAST_REASONING_KEY = 'agySupplierLastReasoning'
   const MAX_ATTACH_IMAGES = 4
   const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
@@ -389,11 +390,28 @@
       return null
     } catch { return null }
   }
+  function loadStickyReasoning() {
+    try {
+      const value = localStorage.getItem(LAST_REASONING_KEY) || ''
+      return EFFORTS.some(option => option.value === value) ? value : ''
+    } catch { return '' }
+  }
+  function saveStickyReasoning(value) {
+    const normalized = EFFORTS.some(option => option.value === value) ? value : ''
+    try {
+      if (normalized) localStorage.setItem(LAST_REASONING_KEY, normalized)
+      else localStorage.removeItem(LAST_REASONING_KEY)
+    } catch {}
+    return normalized
+  }
   function loadReasoning(ref) {
     if (!ref) return ''
     try {
-      const value = localStorage.getItem(reasoningKey(ref)) || ''
-      return EFFORTS.some(option => option.value === value) ? value : ''
+      const raw = localStorage.getItem(reasoningKey(ref))
+      if (raw !== null) {
+        return EFFORTS.some(option => option.value === raw) ? raw : ''
+      }
+      return loadStickyReasoning()
     } catch { return '' }
   }
   function saveSelection(selection) {
@@ -401,11 +419,11 @@
     if (selection && state.pendingReasoning !== null) {
       const chosen = EFFORTS.some(o => o.value === state.pendingReasoning) ? state.pendingReasoning : ''
       state.reasoning = chosen
+      saveStickyReasoning(chosen)
       try {
-        if (chosen) localStorage.setItem(reasoningKey(selection.ref), chosen)
-        else localStorage.removeItem(reasoningKey(selection.ref))
+        localStorage.setItem(reasoningKey(selection.ref), chosen)
       } catch {}
-      state.pendingReasoning = null
+      state.pendingReasoning = chosen || null
     } else {
       state.reasoning = loadReasoning(selection?.ref)
     }
@@ -424,17 +442,16 @@
     syncComposerGenerating()
   }
   function setReasoning(value) {
-    const normalized = EFFORTS.some(option => option.value === value) ? value : ''
+    const normalized = saveStickyReasoning(value)
     if (!state.selected) {
       state.pendingReasoning = normalized
       refreshMenu(true)
       return
     }
     state.reasoning = normalized
-    state.pendingReasoning = null
+    state.pendingReasoning = normalized || null
     try {
-      if (state.reasoning) localStorage.setItem(reasoningKey(state.selected.ref), state.reasoning)
-      else localStorage.removeItem(reasoningKey(state.selected.ref))
+      localStorage.setItem(reasoningKey(state.selected.ref), state.reasoning)
     } catch {}
     applyTrigger()
     refreshMenu(true)
@@ -444,7 +461,7 @@
     if (!state.selected && state.pendingReasoning === null) return
     state.selected = null
     state.reasoning = ''
-    state.pendingReasoning = null
+    state.pendingReasoning = loadStickyReasoning() || null
     try {
       localStorage.removeItem(selectionKey())
       localStorage.removeItem(LAST_SELECTION_KEY)
@@ -1460,11 +1477,22 @@
     return null
   }
 
+  function hasComposerDomImage(composer) {
+    for (const img of composer?.querySelectorAll?.('img') || []) {
+      if (img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]')) continue
+      const w = Number(img.width || 0)
+      const h = Number(img.height || 0)
+      if (w > 0 && w < 24 && h > 0 && h < 24) continue
+      return true
+    }
+    return false
+  }
+
   function hasComposerInput(composer) {
     const ed = findEditor(composer)
     if (readEditorText(ed).trim()) return true
     try { if ((nativeInputBox(composer)?.getMediaAttachments?.()?.length || 0) > 0) return true } catch {}
-    return Boolean(composer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+    return hasComposerDomImage(composer)
   }
 
   function clearHiddenAnchors(composer, keep = null) {
@@ -1689,7 +1717,7 @@
     const current = conversationId()
     if (current === state.lastConversationId) return false
     state.lastConversationId = current
-    state.pendingReasoning = null
+    state.pendingReasoning = loadStickyReasoning() || null
     clearLandingStatus()
     state.selected = loadSelection(current)
     state.reasoning = loadReasoning(state.selected?.ref)
@@ -2066,6 +2094,62 @@
     } catch {}
   }
 
+  function bytesToBase64(val) {
+    if (typeof val === 'string') return val.trim()
+    if (!val) return ''
+    let bytes = null
+    if (val instanceof Uint8Array) bytes = val
+    else if (ArrayBuffer.isView(val)) bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
+    else if (val instanceof ArrayBuffer || Object.prototype.toString.call(val) === '[object ArrayBuffer]') bytes = new Uint8Array(val)
+    if (!bytes || !bytes.length) return ''
+    if (typeof btoa === 'function') {
+      const chunks = []
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)))
+      }
+      try { return btoa(chunks.join('')) } catch { return '' }
+    }
+    if (typeof Buffer === 'function') {
+      try { return Buffer.from(bytes).toString('base64') } catch { return '' }
+    }
+    return ''
+  }
+
+  async function extractNativeMediaItems(nativeMedia, images, { allowBlob = true } = {}) {
+    let hasUnsupported = false
+    if (!Array.isArray(nativeMedia) || !nativeMedia.length) return hasUnsupported
+    for (const item of nativeMedia) {
+      if (!item || typeof item !== 'object') { hasUnsupported = true; continue }
+      const mime = String(item.mimeType || item.inlineData?.mimeType || '').toLowerCase()
+      const rawPayload = (item.payload?.case === 'inlineData' ? item.payload.value : null)
+        ?? item.inlineData?.data
+        ?? item.base64
+        ?? item.data
+        ?? item.thumbnail
+      const b64OrUrl = bytesToBase64(rawPayload)
+      const directUrl = b64OrUrl.startsWith('data:')
+        ? b64OrUrl
+        : String(item.dataUrl || item.url || item.uri || '').trim()
+      if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
+        const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+        if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
+        else hasUnsupported = true
+      } else if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64OrUrl) {
+        const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
+        const dataUrl = `data:${normMime};base64,${b64OrUrl}`
+        if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
+        else hasUnsupported = true
+      } else if (allowBlob && directUrl.startsWith('blob:')) {
+        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(directUrl) : ''
+        if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
+        else hasUnsupported = true
+      } else {
+        hasUnsupported = true
+      }
+    }
+    return hasUnsupported
+  }
+
   async function extractComposerAttachments(composer) {
     if (!composer) return { images: [], hasUnsupported: false }
     const images = []
@@ -2073,24 +2157,8 @@
     try {
       const nativeMedia = nativeInputBox(composer)?.getMediaAttachments?.()
       if (Array.isArray(nativeMedia) && nativeMedia.length) {
-        for (const item of nativeMedia) {
-          const mime = String(item?.mimeType || item?.inlineData?.mimeType || '').toLowerCase()
-          const b64 = String(item?.inlineData?.data || item?.base64 || '').trim()
-          const directUrl = String(item?.dataUrl || item?.url || '').trim()
-          if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64) {
-            const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
-            const dataUrl = `data:${normMime};base64,${b64}`
-            if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
-            else hasUnsupported = true
-          } else if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
-            const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
-            if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
-            else hasUnsupported = true
-          } else {
-            hasUnsupported = true
-          }
-        }
-        return { images, hasUnsupported }
+        hasUnsupported = await extractNativeMediaItems(nativeMedia, images, { allowBlob: true })
+        if (images.length || hasUnsupported) return { images, hasUnsupported }
       }
     } catch {}
     const imgNodes = [...composer.querySelectorAll('img')]
@@ -2280,7 +2348,7 @@
     if (!editor || !selected) return
     const prompt = readEditorText(editor).trim()
     const hasNativeMedia = (() => { try { return (nativeInputBox(activeComposer)?.getMediaAttachments?.()?.length || 0) > 0 } catch { return false } })()
-    const hasImg = hasNativeMedia || Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+    const hasImg = hasNativeMedia || hasComposerDomImage(activeComposer)
     if (!prompt && !hasImg) return
     const mentions = extractMentionRefs(editor)
     await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, mentions, composer: activeComposer })
@@ -2729,9 +2797,17 @@
     const wrapper = function (payload, ...args) {
       if (guard.disposed) return prevSend.call(this, payload, ...args)
       const hasPrompt = extractCascadePrompt(payload)
+      const hasMedia = Array.isArray(payload?.media) && payload.media.length > 0
       const isSideOrCommit = Boolean(payload?.sideQuestion || payload?.isAutoCommit || payload?.trajectoryType === 22)
-      if (state.selected && !state.creating && hasPrompt && !isSideOrCommit) {
-        void dispatchPrompt(hasPrompt, state.selected, state.reasoning, { clearFromComposer: true })
+      if (state.selected && !state.creating && (hasPrompt || hasMedia) && !isSideOrCommit) {
+        if (hasMedia) {
+          const collected = []
+          void extractNativeMediaItems(payload.media, collected, { allowBlob: true }).then(() => {
+            void dispatchPrompt(hasPrompt, state.selected, state.reasoning, { clearFromComposer: true, ...(collected.length ? { images: collected } : {}) })
+          })
+        } else {
+          void dispatchPrompt(hasPrompt, state.selected, state.reasoning, { clearFromComposer: true })
+        }
         return Promise.resolve()
       }
       return prevSend.call(this, payload, ...args)
@@ -3013,6 +3089,7 @@
   state.mixConfig = loadMixConfigLocal()
   state.selected = loadSelection()
   state.reasoning = loadReasoning(state.selected?.ref)
+  state.pendingReasoning = loadStickyReasoning() || null
   reconcileStalePending(state.lastConversationId)
   tick()
   return { ok: true, version: VERSION, models: allModels().length }
