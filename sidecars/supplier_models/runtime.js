@@ -461,7 +461,7 @@
     return String(key || '').startsWith(prefix) ? String(key).slice(prefix.length) : conversationId()
   }
   function canSyncDiskBridge() {
-    return typeof location !== 'undefined' && location?.protocol === 'https:'
+    return typeof location !== 'undefined' && (location?.protocol === 'https:' || location?.protocol === 'http:')
   }
   function syncSelectionToBridge(convId, ref) {
     if (!convId || !canSyncDiskBridge() || !ensureBindings()) return
@@ -1753,7 +1753,7 @@
   const EMPTY_LEXICAL_STATE = '{"root":{"children":[{"children":[],"direction":null,"format":"","indent":0,"type":"paragraph","version":1}],"direction":null,"format":"","indent":0,"type":"root","version":1}}'
 
   function sendDiag(data) {
-    if (location?.protocol !== 'https:') return
+    if (location?.protocol !== 'https:' && location?.protocol !== 'http:') return
     try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'diag', data })) } catch {}
   }
 

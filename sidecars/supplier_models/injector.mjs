@@ -88,10 +88,10 @@ export function loadAgentsRules({ cwd = '', homeDir = homedir(), maxChars = 24_0
   return chunks.join('\n\n')
 }
 
-function targetPage(target) {
+export function targetPage(target) {
   try {
     const url = new URL(target.url)
-    return target.type === 'page' && url.protocol === 'https:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    return target.type === 'page' && (url.protocol === 'https:' || url.protocol === 'http:') && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
   } catch { return false }
 }
 
@@ -417,7 +417,7 @@ export function createSupplierInjector({
     const chatTimeoutMs = clampInt(
       process.env.AGY_SUPPLIER_CHAT_TIMEOUT_MS || (mixCfg.chatTimeoutSec * 1000),
       60_000,
-      1_800_000,
+      3_600_000,
       DEFAULT_CHAT_TIMEOUT_SEC * 1000,
     )
     const controller = new AbortController()

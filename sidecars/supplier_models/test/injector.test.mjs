@@ -688,5 +688,10 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     await new Promise(resolve => setTimeout(resolve, 140))
     assert.ok(evalLog.some(x => x.expr.includes('heartbeat') && x.expr.includes('argüman üretiliyor')))
     assert.equal(injector.activeRequests(), 0)
+
+    const { targetPage } = await import('../injector.mjs')
+    assert.equal(targetPage({ type: 'page', url: 'http://127.0.0.1:61468/c/abc' }), true)
+    assert.equal(targetPage({ type: 'page', url: 'https://127.0.0.1:443/c/abc' }), true)
+    assert.equal(targetPage({ type: 'page', url: 'http://example.com/c/abc' }), false)
   })
 })

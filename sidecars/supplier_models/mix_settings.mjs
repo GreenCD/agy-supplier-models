@@ -27,7 +27,7 @@ export function normalizeMixConfig(raw) {
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     chatMaxToolTurns: clampInt(raw?.chatMaxToolTurns, 1, 150, DEFAULT_CHAT_TOOL_TURNS),
-    chatTimeoutSec: clampInt(raw?.chatTimeoutSec, 60, 1800, DEFAULT_CHAT_TIMEOUT_SEC),
+    chatTimeoutSec: clampInt(raw?.chatTimeoutSec, 60, 3600, DEFAULT_CHAT_TIMEOUT_SEC),
     useAgentsMd: Boolean(raw?.useAgentsMd),
     allowOutsideWorkspace: Boolean(raw?.allowOutsideWorkspace),
     customSystemPrompt: typeof raw?.customSystemPrompt === 'string'
@@ -77,7 +77,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     const h = healthData?.[m.ref]
     if (h?.cooldownUntil > now) {
       const mins = Math.max(1, Math.ceil((h.cooldownUntil - now) / 60_000))
-      return `${m.model} (${m.ref}) [冷却中，约${mins}分钟后恢复，优先避开]`
+      return `${m.model} (${m.ref}) [beklemede, ~${mins} dk sonra açılır; mümkünse atla]`
     }
     if (h?.ewmaMs > 0) {
       return `${m.model} (${m.ref}) [~${Math.round(h.ewmaMs / 100) / 10}s]`
@@ -86,29 +86,29 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
   }
   const modelLines = pub.length
     ? pub.map(p => `- ${p.name} [${p.protocol}]: ${p.models.map(formatModel).join(', ')}`).join('\n')
-    : '- 当前未检测到可用第三方模型（可先用 supplier_list_models 复查）。'
+    : '- Kullanılabilir harici sağlayıcı modeli bulunamadı (önce `supplier_list_models` ile kontrol edebilirsin).'
 
   const lines = [
-    '[供应商混合协作策略已开启 — 主力模型自主调度指令]',
-    `当前开关状态：多模型并发盲评混合第三方=${cfg.blindReviewMix ? '开启' : '关闭'}；蜂群模式混合启用第三方=${cfg.swarmMix ? '开启' : '关闭'}。`,
-    '调度权全权交给当前主力模型自行判断，无需向用户逐一询问具体模型或分工。',
+    '[Sağlayıcı Hibrit İşbirliği Politikası Aktif — Ana Model Otonom Yönlendirmesi]',
+    `Mevcut anahtarlar: Çoklu Model Paralel Kör İnceleme=${cfg.blindReviewMix ? 'Açık' : 'Kapalı'}; Swarm Harici Ajanlar=${cfg.swarmMix ? 'Açık' : 'Kapalı'}.`,
+    'Model seçim ve görev dağılımı kararı tamamen ana modele aittir; kullanıcıya tek tek model sormana gerek yok.',
     '',
-    '可用第三方供应商模型清单：',
+    'Kullanılabilir harici sağlayıcı modelleri:',
     modelLines,
     '',
-    '自主协作规则：',
+    'Otonom kurallar:',
   ]
 
   if (cfg.blindReviewMix) {
     lines.push(
-      '1. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 `supplier_parallel` 并发盲评（或 `supplier_ask` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。',
+      '1. [Paralel Kör İnceleme Aktif] Karmaşık mimari tasarım, Code Review, zor hata ayıklama, alternatif kıyaslaması veya yüksek riskli değişikliklerde yukarıdaki tamamlayıcı 2–3 modeli seçip `supplier_parallel` (veya tekil karşılaştırma için `supplier_ask`) çağır; sonuçları çapraz doğrulayıp nihai kararı kendin uygula. Basit tek satırlık işlerde gereksiz yere tetikleme.',
     )
   }
   if (cfg.swarmMix) {
     lines.push(
-      `${cfg.blindReviewMix ? '2' : '1'}. 【蜂群模式混合启用】执行 /swarm（蜂群）、多智能体并行开发或 run_workflow 编排时，请主动采用「Gemini 原生智能体 + 第三方模型」混合编排：根据子任务性质自主将适合的模型分派给 \`supplier_agent_run\`（只读审计用 mode="read_only"，独立编码与单测用 mode="workspace_write" 并按需开启 allowCommands=true，严格避免与原生工人并发编辑同一批文件）或用 \`supplier_parallel\` 做阶段交叉验收，无需用户手动指定模型分工。`,
+      `${cfg.blindReviewMix ? '2' : '1'}. [Swarm Harici Ajanlar Aktif] /swarm, paralel çoklu ajan geliştirme veya run_workflow orkestrasyonunda salt okunur denetim için \`supplier_agent_run(mode="read_only")\`, bağımsız kod/test için \`mode="workspace_write"\` (aynı dosyalara paralel yazmaktan kaçınarak) veya ara doğrulama için \`supplier_parallel\` kullan.`,
     )
   }
-  lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')
+  lines.push('Özyineleme sınırı: Eğer şu an zaten alt görev veya MCP araçsız sade bir ortamdaysan gereksiz alt çağrı yapmadan işini doğrudan tamamla.')
   return lines.join('\n')
 }

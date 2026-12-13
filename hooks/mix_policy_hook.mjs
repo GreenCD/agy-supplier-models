@@ -97,7 +97,7 @@ async function main() {
   process.stdout.write(JSON.stringify({
     injectSteps: [{
       systemMessage: {
-        systemMessage: '[供应商混合协作开关更新] 用户已关闭第三方模型混合协作开关（多模型并发盲评混合第三方：关闭；蜂群模式混合启用第三方：关闭）。后续请恢复仅使用原生模型，除非用户明确点名调用第三方模型。',
+        systemMessage: '[Sağlayıcı Hibrit Anahtarları Kapatıldı] Kullanıcı harici model hibrit yönlendirmesini kapattı (Çoklu Model Paralel Kör İnceleme: Kapalı; Swarm Harici Ajanlar: Kapalı). Kullanıcı özellikle istemedikçe yalnızca yerleşik modelle devam et.',
       },
     }],
   }))

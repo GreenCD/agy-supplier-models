@@ -76,7 +76,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     const msg = buildMixPolicyMessage(saved, catalog)
     assert.match(msg, /glm-5\.3/)
     assert.match(msg, /supplier_parallel/)
-    assert.match(msg, /自行判断/)
+    assert.match(msg, /tamamen ana modele aittir/)
     assert.equal(msg.includes('sk-never-leak'), false)
 
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -115,7 +115,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(r1.code, 0)
     assert.equal(r1.output.injectSteps.length, 1)
     const injected1 = r1.output.injectSteps[0].systemMessage.systemMessage
-    assert.match(injected1, /多模型并发盲评混合第三方=开启/)
+    assert.match(injected1, /Çoklu Model Paralel Kör İnceleme=Açık/)
     assert.match(injected1, /supplier_parallel/)
     assert.equal(injected1.includes('sk-hook-secret'), false)
 
@@ -127,13 +127,13 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     saveMixConfig({ blindReviewMix: true, swarmMix: true }, mixStore)
     const r3 = await runHook({ conversationId: 'conv-1', invocationNum: 4 }, env)
     const injected3 = r3.output.injectSteps[0].systemMessage.systemMessage
-    assert.match(injected3, /蜂群模式混合启用第三方=开启/)
+    assert.match(injected3, /Swarm Harici Ajanlar=Açık/)
     assert.match(injected3, /supplier_agent_run/)
 
     // 5. Turn both off -> injects one-time deactivation notice, then {}
     saveMixConfig({ blindReviewMix: false, swarmMix: false }, mixStore)
     const r4 = await runHook({ conversationId: 'conv-1', invocationNum: 5 }, env)
-    assert.match(r4.output.injectSteps[0].systemMessage.systemMessage, /已关闭/)
+    assert.match(r4.output.injectSteps[0].systemMessage.systemMessage, /Kapatıldı/)
     const r5 = await runHook({ conversationId: 'conv-1', invocationNum: 6 }, env)
     assert.deepEqual(r5.output, {})
 

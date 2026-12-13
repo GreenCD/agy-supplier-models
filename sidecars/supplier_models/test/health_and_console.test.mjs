@@ -108,7 +108,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
 
     const policy = buildMixPolicyMessage({ blindReviewMix: true, swarmMix: true }, providers, loadHealthStore(store))
     assert.match(policy, /glm-5\.3 \(p1::glm-5\.3\) \[~/)
-    assert.match(policy, /kimi-k3\.1-pro \(p1::kimi-k3\.1-pro\) \[冷却中/)
+    assert.match(policy, /kimi-k3\.1-pro \(p1::kimi-k3\.1-pro\) \[beklemede/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
