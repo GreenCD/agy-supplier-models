@@ -8,13 +8,14 @@
 
 ## Bu Çataldaki (Fork) Öne Çıkan İyileştirmeler
 
-- **Tam Türkçe Arayüz & Modern Zaman Çizelgesi Görünümü:** Model menüsü, düşünme süreci, dosya/diff/komut rozetli zaman çizelgesi (`Analiz edildi`, `Düzenlendi +N -M`, `Çalıştırıldı exit=0`) ve Sağlayıcı Kontrol Paneli tamamen Türkçe ve kaydırılabilir kompakt yapıda.
+- **Tam Türkçe Arayüz & Semantik Renkli Zaman Çizelgesi:** Model menüsü, düşünme süreci, kategori renkli rozetler (`Analiz edildi`, `Toplu okundu`, `Düzenlendi +N -M`, `Oluşturuldu`, `Çalıştırıldı exit=0`, `Doğrulandı`) ve 280px kaydırılabilir araç çekmecesi.
+- **Tur Başı Atomik `Değişiklikleri Geri Al` & Canlı Token/Hız Telemetrisi:** Her turun dokunduğu dosyaların ilk halleri diske (`*.undo-<turnId>.json`) yedeklenir ve kart altında tek tıkla **`Değişiklikleri Geri Al`** butonu sunulur; upstream SSE `usage` paketlerinden gerçek `in / out · tok/sn` (veya `krk/sn`) telemetrisi başlıkta gösterilir.
 - **Protokol Seviyesinde Checkpoint & Yerinde `Devam Et`:** Uzun araç zincirleri (`100+` adım) kesilirse, durdurulursa veya üst akış hatası verirse tüm `protocolMessages` bağlamı, dosya okumaları ve ara düşünce diske (`*.cp-<turnId>.json`) atomik kaydedilir; tek tıkla **`Devam Et`** ile baştan tarama yapmadan aynı kart üzerinde kaldığı adımdan sürdürür.
-- **Genişletilmiş Okuma/Yazma & Araç Kapasiteleri (`200` Adım / `60 dk`):**
-  - `read_file`: Varsayılan **400 satır** (tek çağrıda maks. **800 satır** / **64 KB**).
-  - `edit_file`: Tek çağrıda birden fazla noktayı güncelleyen **atomik çoklu düzenleme (`edits[]`)** ve net satır farkı (`+added -removed`) takibi.
-  - `write_file`: Büyük çıktılar için `append: true` parça ekleme desteği; varsayılan `maxOutputTokens` (`32768` fallback) artırımı.
-  - `run_command`: Windows'ta `stdin` EOF kilitlemelerini (`findstr` vb.) önleyen otomatik stdin kapatma, **48 KB** çıktı tamponu ve `60–300 sn` komut süresi; toplam yanıt zaman aşımı **`10–60 dk`**, maksimum araç turu **`15–200 Adım`**.
+- **Genişletilmiş Okuma/Yazma & Otomatik Doğrulama (`500` Adım / `120 dk`):**
+  - `read_file` & `read_files`: Tek dosyada varsayılan **400 satır** (maks. **800 satır** / **64 KB**); `read_files` ile tek çağrıda **1–8 dosya** toplu okuma.
+  - `edit_file` & `write_file`: **Atomik çoklu düzenleme (`edits[]`)**, satır farkı (`+N -M`), `append: true` parça yazım ve `32768` varsayılan çıktı token tavanı.
+  - **Otomatik Sözdizimi Doğrulaması:** Değiştirilen `.py` / `.js` / `.mjs` / `.json` dosyaları yanıt bitmeden otomatik kontrol edilir; sözdizimi hatası varsa model düzeltmeye yönlendirilir (Kontrol Paneli'nden kapatılıp açılabilir).
+  - `run_command`: Windows'ta `stdin` EOF kilitlemelerini (`findstr` vb.) önleyen otomatik stdin kapatma, **48 KB** çıktı tamponu ve `60–300 sn` komut süresi; toplam yanıt zaman aşımı **`10–120 dk`**, maksimum araç turu **`30–500 Adım`**.
 - **Multimodal `Ctrl+V` Görsel İletimi & Kalıcı `Akıl Yürütme`:** Antigravity `2.40.0` `MediaSchema` (`Uint8Array` inlineData) ekran görüntüleri doğrudan Base64 multimodal veri olarak iletilir; seçtiğin `Akıl Yürütme` seviyesi (`agySupplierLastReasoning`) sohbet ve yeniden açılışlar boyunca korunur.
 - **Antigravity Proje & Kaydırma Uyumluluğu:**
   - `localhost` / `127.0.0.1` loopback uyumu, boş/gizli `listbox` & Lexical temizleme, `Esc` editör/terminal koruması.
@@ -48,8 +49,8 @@ Ardından Antigravity eklenti yöneticisinden `agy-supplier-models` eklentisini 
 1. **Sağlayıcı Seçimi:** Sohbet kutusu altındaki model seçiciyi açıp **Harici Sağlayıcı Modelleri** bölümünden `Akıl Yürütme` seviyesini ve modelinizi seçin.
 2. **Araç Yetkisi:** Aynı menüden veya sağ üstteki **Sağlayıcı Kontrol Paneli** üzerinden `Kapalı`, `Web + Salt Okunur` veya `Web + Okuma/Yazma` modunu seçin.
 3. **Kontrol Paneli (`Sağlayıcı Kontrol Paneli`):**
-   - `Maksimum Araç Adımı` (`15 / 30 / 60 / 100 / 150 / 200`) ve `Yanıt Zaman Aşımı` (`10 / 20 / 30 / 45 / 60 dk`) ayarlarını anlık değiştirin.
-   - `Ana Sistem Promptu`, `AGENTS.md` ve `Proje Dışında Tam Araç Yetkisi` seçeneklerini yönetin.
+   - `Maksimum Araç Adımı` (`30 / 60 / 150 / 300 / 500`) ve `Yanıt Zaman Aşımı` (`10 / 30 / 60 / 90 / 120 dk`) ayarlarını anlık değiştirin.
+   - `Ana Sistem Promptu`, `AGENTS.md`, `Otomatik Sözdizimi Doğrulaması` ve `Proje Dışında Tam Araç Yetkisi` seçeneklerini yönetin.
    - `Tümünü Test Et` ile sağlayıcı/model gecikme ve sağlık durumunu kontrol edin.
 4. **Kesinti / Hata Durumunda `Devam Et`:** Üretim yarım kalırsa kart üzerindeki `Devam Et` butonuna basarak modelin o ana kadarki tool çıktıları ve düşünme sürecinden devam etmesini sağlayın.
 

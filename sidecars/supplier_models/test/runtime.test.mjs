@@ -1209,4 +1209,44 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.ok(annCalls.some(c => c.patch?.projectId === 'proj_rt' && c.merge === true))
     env.cleanup()
   })
+
+  it('renders semantic colored tool kinds, usage telemetry, and reverts edits via Değişiklikleri Geri Al button', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('telemetry and undo test')
+    const reqId = env.bridgeCalls[0].requestId
+
+    env.sandbox.__agySupplierHost.toolEvent(reqId, {
+      id: '1_rf',
+      name: 'read_files',
+      args: { files: [{ path: 'a.py' }, { path: 'b.py' }] },
+      status: 'ok',
+      summary: '2/2 dosya',
+    }, 'convA')
+    env.sandbox.__agySupplierHost.complete(reqId, 'Güncellendi', 'convA', '', {
+      usage: { promptTokens: 12500, completionTokens: 1200, reasoningTokens: 400, tokPerSec: 64.5, rounds: 2 },
+      undoFiles: ['a.py', 'b.py'],
+    })
+
+    const toolRow = env.doc.querySelector('.agy-supplier-tool-item')
+    assert.equal(toolRow.getAttribute('data-kind'), 'read')
+    assert.match(toolRow.textContent, /Toplu okundu/)
+    const metaText = env.doc.querySelector(`[data-agy-supplier-turn="${reqId}"] .agy-supplier-meta`).textContent
+    assert.match(metaText, /12\.5k in \/ 1\.2k out · 64\.5 tok\/sn/)
+
+    const revertBtn = env.doc.querySelector(`[data-agy-supplier-revert="${reqId}"]`)
+    assert.ok(revertBtn)
+    assert.equal(revertBtn.textContent, 'Değişiklikleri Geri Al (2)')
+
+    env.bridgeCalls.length = 0
+    env.clickEl(revertBtn)
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].type, 'revertTurn')
+    assert.equal(env.bridgeCalls[0].requestId, reqId)
+
+    env.sandbox.__agySupplierHost.reverted(reqId, 'convA', { ok: true, restored: ['a.py'], removed: ['b.py'] })
+    assert.equal(env.doc.querySelector(`[data-agy-supplier-revert="${reqId}"]`), null)
+    assert.match(env.doc.querySelector(`[data-agy-supplier-turn="${reqId}"] .agy-supplier-revert-note`).textContent, /geri alındı/)
+    env.cleanup()
+  })
 })

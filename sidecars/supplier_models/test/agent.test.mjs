@@ -200,7 +200,7 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     fs.writeFileSync(path.join(work, 'a.txt'), 'hello')
 
     const ro = createToolExecutor({ cwd: work, mode: 'read_only', allowCommands: true })
-    assert.deepEqual(ro.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file'])
+    assert.deepEqual(ro.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file', 'read_files'])
     const wDenied = await ro.execute('write_file', { path: 'b.txt', content: 'x' })
     assert.equal(wDenied.ok, false)
     assert.match(wDenied.output, /Permission denied/)
@@ -208,7 +208,7 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.equal(cDenied.ok, false)
 
     const ww = createToolExecutor({ cwd: work, mode: 'workspace_write', allowCommands: false })
-    assert.deepEqual(ww.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file'])
+    assert.deepEqual(ww.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file', 'read_files', 'write_file', 'edit_file', 'delete_file'])
     assert.equal((await ww.execute('write_file', { path: 'sub/b.txt', content: 'ok' })).ok, true)
     const found = await ww.execute('find_files', { pattern: '*.txt' })
     assert.equal(found.ok, true)
@@ -482,6 +482,34 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     })
     assert.equal(eofRes.ok, true)
     assert.match(eofRes.output, /STDIN_EOF/)
+
+    // 6. read_files batch reader reads multiple files + skips missing cleanly
+    fs.writeFileSync(path.join(tmp, 'f1.txt'), 'ONE_CONTENT\n', 'utf8')
+    fs.writeFileSync(path.join(tmp, 'f2.txt'), 'TWO_CONTENT\n', 'utf8')
+    const batchRead = await exec.execute('read_files', {
+      files: [{ path: 'f1.txt' }, { path: 'f2.txt' }, { path: 'missing.txt' }],
+    })
+    assert.equal(batchRead.ok, true)
+    assert.equal(batchRead.summary, '2/3 dosya')
+    assert.match(batchRead.output, /ONE_CONTENT/)
+    assert.match(batchRead.output, /TWO_CONTENT/)
+    assert.match(batchRead.output, /File not found/)
+
+    // 7. verifyModifiedSyntax detects JS/JSON errors and getSnapshots captures original state
+    await exec.execute('write_file', { path: 'broken.js', content: 'function bad( {' })
+    await exec.execute('write_file', { path: 'bad.json', content: '{invalid' })
+    const synBad = await exec.verifyModifiedSyntax()
+    assert.equal(synBad.checked.length, 2)
+    assert.equal(synBad.errors.length, 2)
+
+    await exec.execute('write_file', { path: 'broken.js', content: 'function good() { return 1 }\n' })
+    await exec.execute('write_file', { path: 'bad.json', content: '{"ok":true}\n' })
+    const synOk = await exec.verifyModifiedSyntax()
+    assert.equal(synOk.checked.length, 2)
+    assert.equal(synOk.errors.length, 0)
+    const snaps = exec.getSnapshots()
+    assert.ok(snaps.some(s => s.relPath === 'multi.txt' && s.existed && s.beforeContent.includes('alpha')))
+    assert.ok(snaps.some(s => s.relPath === 'broken.js' && s.existed === false))
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

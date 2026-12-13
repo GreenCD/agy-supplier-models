@@ -114,6 +114,33 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           res.end('data: [DONE]\n\n')
           return
         }
+        if (text === 'syntax-undo-usage-flow') {
+          const toolOut = parsed.messages.filter(m => m.role === 'tool')
+          const userMsgs = parsed.messages.filter(m => m.role === 'user')
+          const hasSyntaxErr = userMsgs.some(m => String(m.content || '').includes('Otomatik Sözdizimi Doğrulaması Başarısız'))
+          if (!toolOut.length) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"syn_tc1","function":{"name":"edit_file","arguments":"{\\"path\\":\\"app.js\\",\\"target\\":\\"const v = \\\\\\"OK_ORIG\\\\\\";\\",\\"replacement\\":\\"function broken( {\\"}"}}]}}]}\n\n')
+            res.end('data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":30}}\n\ndata: [DONE]\n\n')
+            return
+          }
+          if (!hasSyntaxErr) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: {"choices":[{"delta":{"content":"Written bad file"}}],"usage":{"prompt_tokens":1500,"completion_tokens":20}}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          if (toolOut.length === 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"syn_tc2","function":{"name":"write_file","arguments":"{\\"path\\":\\"app.js\\",\\"content\\":\\"const fixed = 1;\\\\n\\"}"}}]}}]}\n\n')
+            res.end('data: {"choices":[],"usage":{"prompt_tokens":1800,"completion_tokens":25}}\n\ndata: [DONE]\n\n')
+            return
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"content":"AUTO_FIXED_SYNTAX_OK"}}],"usage":{"prompt_tokens":2000,"completion_tokens":40}}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'checkpoint-resume-flow') {
           const hasTool = parsed.messages.some(m => m.role === 'tool' && String(m.content || '').includes('WORLD_FROM_FILE'))
           const hasResume = parsed.messages.some(m => m.role === 'user' && String(m.content || '').includes('Oturum kaldığı yerden devam ediyor'))
@@ -257,6 +284,7 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           else if (expr.includes('__agySupplierHost?.error')) evalLog.push({ kind: 'error', expr })
           else if (expr.includes('__agySupplierHost?.stopped')) evalLog.push({ kind: 'stopped', expr })
           else if (expr.includes('__agySupplierHost?.heartbeat')) evalLog.push({ kind: 'heartbeat', expr })
+          else if (expr.includes('__agySupplierHost?.reverted')) evalLog.push({ kind: 'reverted', expr })
           else if (expr.includes('__agySupplierHost?.hydrate')) evalLog.push({ kind: 'hydrate', expr })
           wsClient.send({ id: msg.id, result: { result: { value: { ok: true } } } })
           return
@@ -767,5 +795,55 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(loadTurnCheckpoint('convCp1', 'r_cp_1', testChatDir), null)
 
     fs.rmSync(cpWork, { recursive: true, force: true })
+  })
+
+  it('auto-verifies syntax errors, forwards SSE token usage telemetry, and reverts turn file edits via revertTurn', async () => {
+    const synWork = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-syn-work-'))
+    fs.writeFileSync(path.join(synWork, 'app.js'), 'const v = "OK_ORIG";\n', 'utf8')
+    evalLog.length = 0
+
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_syn_1',
+          conversationId: 'convSyn1',
+          cwd: synWork,
+          ref: 'p1::m1',
+          toolsMode: 'full',
+          messages: [{ role: 'user', content: 'syntax-undo-usage-flow' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 60 && !evalLog.some(x => x.kind === 'complete' || x.kind === 'error'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('AUTO_FIXED_SYNTAX_OK')), `evalLog=${JSON.stringify(evalLog.slice(-6))}`)
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('"promptTokens":2000') && x.expr.includes('"undoFiles":["app.js"]')))
+    assert.match(fs.readFileSync(path.join(synWork, 'app.js'), 'utf8'), /const fixed = 1/)
+
+    // Now trigger revertTurn via bridge -> must restore original app.js verbatim and emit reverted()
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'revertTurn',
+          requestId: 'r_syn_1',
+          conversationId: 'convSyn1',
+        }),
+      },
+    })
+    for (let i = 0; i < 40 && !evalLog.some(x => x.kind === 'reverted'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    assert.ok(evalLog.some(x => x.kind === 'reverted' && x.expr.includes('"ok":true') && x.expr.includes('app.js')))
+    assert.equal(fs.readFileSync(path.join(synWork, 'app.js'), 'utf8'), 'const v = "OK_ORIG";\n')
+
+    fs.rmSync(synWork, { recursive: true, force: true })
   })
 })

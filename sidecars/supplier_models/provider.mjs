@@ -458,6 +458,52 @@ function createThinkSplitter(emitReasoning, emitDelta) {
   }
 }
 
+function extractUsageFromPayload(protocol, payload) {
+  if (!payload || typeof payload !== 'object') return null
+  if (protocol === 'openai') {
+    const u = payload.usage
+    if (!u || typeof u !== 'object') return null
+    return {
+      promptTokens: Number(u.prompt_tokens) || 0,
+      completionTokens: Number(u.completion_tokens) || 0,
+      reasoningTokens: Number(u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens) || 0,
+    }
+  }
+  if (protocol === 'openai-responses') {
+    const u = payload.response?.usage || payload.usage
+    if (!u || typeof u !== 'object') return null
+    return {
+      promptTokens: Number(u.input_tokens ?? u.prompt_tokens) || 0,
+      completionTokens: Number(u.output_tokens ?? u.completion_tokens) || 0,
+      reasoningTokens: Number(u.output_tokens_details?.reasoning_tokens) || 0,
+    }
+  }
+  if (protocol === 'anthropic') {
+    const u = payload.message?.usage || payload.usage
+    if (!u || typeof u !== 'object') return null
+    return {
+      promptTokens: Number(u.input_tokens) || 0,
+      completionTokens: Number(u.output_tokens) || 0,
+      reasoningTokens: 0,
+    }
+  }
+  const u = payload.usageMetadata
+  if (!u || typeof u !== 'object') return null
+  return {
+    promptTokens: Number(u.promptTokenCount) || 0,
+    completionTokens: Number(u.candidatesTokenCount) || 0,
+    reasoningTokens: Number(u.thoughtsTokenCount) || 0,
+  }
+}
+
+function mergeUsage(target, next) {
+  if (!next) return target
+  if (next.promptTokens > 0) target.promptTokens = next.promptTokens
+  if (next.completionTokens > 0) target.completionTokens = Math.max(target.completionTokens, next.completionTokens)
+  if (next.reasoningTokens > 0) target.reasoningTokens = Math.max(target.reasoningTokens, next.reasoningTokens)
+  return target
+}
+
 export async function streamCompletion({
   ref,
   messages,
@@ -465,6 +511,7 @@ export async function streamCompletion({
   reasoning = '',
   onDelta,
   onReasoning,
+  onUsage,
   onActivity,
   onConnected,
   onKeepalive,
@@ -490,9 +537,11 @@ export async function streamCompletion({
   let full = ''
   let reasoningFull = ''
   let receivedPayload = false
+  let firstTokenAt = 0
   let keepaliveCount = 0
-  const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
-  const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+  const usage = { promptTokens: 0, completionTokens: 0, reasoningTokens: 0 }
+  const emit = text => { if (text) { if (!firstTokenAt) firstTokenAt = Date.now(); receivedPayload = true; full += text; onDelta?.(text, full) } }
+  const emitReasoning = text => { if (text) { if (!firstTokenAt) firstTokenAt = Date.now(); receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
 
   if (!contentType.includes('text/event-stream')) {
     const data = await res.json()
@@ -502,12 +551,14 @@ export async function streamCompletion({
       if (errMsg) throw new Error(errMsg)
     }
     for (const item of items) {
+      mergeUsage(usage, extractUsageFromPayload(provider.protocol, item))
       emitReasoning(extractReasoning(provider, item))
       emit(extractDelta(provider, item, { streaming: false }))
     }
     if (!full && !reasoningFull) {
       throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
     }
+    onUsage?.({ ...usage, genMs: firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : (Date.now() - startedAt) })
     return full
   }
 
@@ -531,6 +582,7 @@ export async function streamCompletion({
     }
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
+    mergeUsage(usage, extractUsageFromPayload(provider.protocol, payload))
     const rText = extractReasoning(provider, payload)
     if (rText) emitReasoning(rText)
     const dText = extractDelta(provider, payload, { streaming: true })
@@ -578,6 +630,7 @@ export async function streamCompletion({
   if (!full && !reasoningFull) {
     throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
   }
+  onUsage?.({ ...usage, genMs: firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : (Date.now() - startedAt) })
   return full
 }
 
@@ -788,7 +841,7 @@ function parseTurnJson(provider, data, providers) {
         arguments: safeParseArgs(tc?.function?.arguments),
       }))
       .filter(tc => tc.name)
-    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || '') }
+    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || ''), usage: extractUsageFromPayload('openai', data) }
   }
   if (provider.protocol === 'openai-responses') {
     const output = Array.isArray(data?.output) ? data.output : []
@@ -802,7 +855,7 @@ function parseTurnJson(provider, data, providers) {
         arguments: safeParseArgs(item.arguments),
       }))
     const finishReason = String(data?.incomplete_details?.reason || data?.status || '')
-    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason }
+    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason, usage: extractUsageFromPayload('openai-responses', data) }
   }
   if (provider.protocol === 'anthropic') {
     const content = Array.isArray(data?.content) ? data.content : []
@@ -815,7 +868,7 @@ function parseTurnJson(provider, data, providers) {
         name: b.name,
         arguments: safeParseArgs(b.input),
       }))
-    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || '') }
+    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || ''), usage: extractUsageFromPayload('anthropic', data) }
   }
   const parts = items.flatMap(item => Array.isArray(item?.candidates?.[0]?.content?.parts) ? item.candidates[0].content.parts : [])
   const rText = extractReasoning(provider, items)
@@ -828,7 +881,7 @@ function parseTurnJson(provider, data, providers) {
       arguments: safeParseArgs(p.functionCall.args),
     }))
   const gemReason = String(items.at(-1)?.candidates?.[0]?.finishReason || '')
-  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason }
+  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason, usage: extractUsageFromPayload('gemini', items.at(-1)) }
 }
 
 export async function streamTurnWithTools({
@@ -888,9 +941,11 @@ export async function streamTurnWithTools({
     let full = ''
     let reasoningFull = ''
     let receivedPayload = false
+    let firstTokenAt = 0
     let keepaliveCount = 0
-    const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
-    const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+    const usage = { promptTokens: 0, completionTokens: 0, reasoningTokens: 0 }
+    const emit = text => { if (text) { if (!firstTokenAt) firstTokenAt = Date.now(); receivedPayload = true; full += text; onDelta?.(text, full) } }
+    const emitReasoning = text => { if (text) { if (!firstTokenAt) firstTokenAt = Date.now(); receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
 
     const oaiToolMap = new Map()
@@ -915,6 +970,7 @@ export async function streamTurnWithTools({
       try { payload = JSON.parse(raw) } catch { return }
       const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(redactText(errMsg, providers))
+      mergeUsage(usage, extractUsageFromPayload(provider.protocol, payload))
 
       if (provider.protocol === 'openai') {
         const fr = payload?.choices?.[0]?.finish_reason
@@ -936,7 +992,7 @@ export async function streamTurnWithTools({
           if (typeof tc?.function?.arguments === 'string') cur.args += tc.function.arguments
           else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') cur.args = JSON.stringify(tc.function.arguments)
           oaiToolMap.set(idx, cur)
-          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
+          if (cur.name) { if (!firstTokenAt) firstTokenAt = Date.now(); receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
         }
         return
       }
@@ -1076,6 +1132,7 @@ export async function streamTurnWithTools({
           })),
         } : {}),
       }
+      const genMs = firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : Math.max(1, Date.now() - startedAt)
       return {
         protocol: 'openai',
         text: full,
@@ -1083,6 +1140,8 @@ export async function streamTurnWithTools({
         toolCalls: toolCalls.map(({ _rawArgs, ...rest }) => rest),
         rawAssistant,
         finishReason,
+        usage,
+        genMs,
       }
     }
 
@@ -1095,7 +1154,8 @@ export async function streamTurnWithTools({
           name: item.name,
           arguments: safeParseArgs(item.arguments),
         }))
-      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason }
+      const genMs = firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : Math.max(1, Date.now() - startedAt)
+      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason, usage, genMs }
     }
 
     if (provider.protocol === 'anthropic') {
@@ -1113,7 +1173,8 @@ export async function streamTurnWithTools({
           name: b.name,
           arguments: safeParseArgs(b.input),
         }))
-      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason }
+      const genMs = firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : Math.max(1, Date.now() - startedAt)
+      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason, usage, genMs }
     }
 
     const toolCalls = gemParts
@@ -1123,7 +1184,8 @@ export async function streamTurnWithTools({
         name: p.functionCall.name,
         arguments: safeParseArgs(p.functionCall.args),
       }))
-    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
+    const genMs = firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : Math.max(1, Date.now() - startedAt)
+    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason, usage, genMs }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
   }

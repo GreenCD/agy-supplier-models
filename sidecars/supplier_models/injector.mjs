@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import {
+  applyTurnUndo,
   defaultChatDir,
   deleteTurnCheckpoint,
   loadChatRecord,
@@ -12,6 +13,7 @@ import {
   saveChatHistory,
   saveChatSelection,
   saveTurnCheckpoint,
+  saveTurnUndo,
 } from './chat_store.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import {
@@ -349,6 +351,7 @@ export function createSupplierInjector({
       chatTimeoutSec: cfg.chatTimeoutSec,
       useAgentsMd: cfg.useAgentsMd,
       allowOutsideWorkspace: cfg.allowOutsideWorkspace,
+      autoSyntaxCheck: cfg.autoSyntaxCheck !== false,
       hasCustomSystemPrompt: Boolean(cfg.customSystemPrompt.trim()),
     }
     const signature = JSON.stringify(compact)
@@ -424,6 +427,7 @@ export function createSupplierInjector({
         ...(payload.chatTimeoutSec !== undefined ? { chatTimeoutSec: payload.chatTimeoutSec } : {}),
         ...(typeof payload.useAgentsMd === 'boolean' ? { useAgentsMd: payload.useAgentsMd } : {}),
         ...(typeof payload.allowOutsideWorkspace === 'boolean' ? { allowOutsideWorkspace: payload.allowOutsideWorkspace } : {}),
+        ...(typeof payload.autoSyntaxCheck === 'boolean' ? { autoSyntaxCheck: payload.autoSyntaxCheck } : {}),
         ...(typeof payload.customSystemPrompt === 'string' ? { customSystemPrompt: payload.customSystemPrompt } : {}),
       }, mixStore)
       for (const targetEntry of sockets.values()) {
@@ -433,6 +437,12 @@ export function createSupplierInjector({
     }
     const id = String(payload.requestId || '').slice(0, 80)
     if (!id) return
+    if (payload.type === 'revertTurn') {
+      const conv = String(payload.conversationId || '').slice(0, 120)
+      const res = applyTurnUndo(conv, id, chatDir)
+      await evaluate(entry, `globalThis.__agySupplierHost?.reverted?.(${JSON.stringify(id)}, ${JSON.stringify(conv)}, ${JSON.stringify(res)}) ? 1 : 0`).catch(() => {})
+      return
+    }
     if (payload.type === 'abort') {
       const controller = entry.aborts.get(id)
       if (controller) controller.abort(new Error('Kullanıcı üretimi durdurdu'))
@@ -487,7 +497,7 @@ export function createSupplierInjector({
     const chatTimeoutMs = clampInt(
       process.env.AGY_SUPPLIER_CHAT_TIMEOUT_MS || (mixCfg.chatTimeoutSec * 1000),
       60_000,
-      3_600_000,
+      7_200_000,
       DEFAULT_CHAT_TIMEOUT_SEC * 1000,
     )
     const controller = new AbortController()
@@ -508,6 +518,35 @@ export function createSupplierInjector({
     let flushChain = Promise.resolve()
     let finished = false
     let saveCheckpointFn = null
+    let undoSnapshotsFn = null
+    const usageSummary = { promptTokens: 0, completionTokens: 0, reasoningTokens: 0, genMs: 0, rounds: 0, outChars: 0 }
+    const trackUsage = (u, genMs = 0, outChars = 0) => {
+      usageSummary.rounds += 1
+      usageSummary.genMs += Math.max(0, Number(genMs) || 0)
+      usageSummary.outChars += Math.max(0, Number(outChars) || 0)
+      if (!u || typeof u !== 'object') return
+      if (u.promptTokens > 0) usageSummary.promptTokens = Number(u.promptTokens)
+      if (u.completionTokens > 0) usageSummary.completionTokens += Number(u.completionTokens)
+      if (u.reasoningTokens > 0) usageSummary.reasoningTokens += Number(u.reasoningTokens)
+    }
+    const buildUsageMeta = () => {
+      const sec = usageSummary.genMs / 1000
+      const tokPerSec = (usageSummary.completionTokens > 0 && sec > 0.15)
+        ? Math.round((usageSummary.completionTokens / sec) * 10) / 10
+        : 0
+      const charsPerSec = (usageSummary.outChars > 0 && sec > 0.15)
+        ? Math.round(usageSummary.outChars / sec)
+        : 0
+      if (!usageSummary.promptTokens && !usageSummary.completionTokens && !charsPerSec) return null
+      return {
+        promptTokens: usageSummary.promptTokens,
+        completionTokens: usageSummary.completionTokens,
+        reasoningTokens: usageSummary.reasoningTokens,
+        tokPerSec,
+        charsPerSec,
+        rounds: usageSummary.rounds,
+      }
+    }
     const reqState = {
       id,
       ref,
@@ -619,6 +658,7 @@ export function createSupplierInjector({
             providers,
             onDelta: pushDelta,
             onReasoning: pushReasoning,
+            onUsage: u => trackUsage(u, u?.genMs, answer.length + reasoningFull.length),
             onConnected,
             onKeepalive,
           })
@@ -634,6 +674,7 @@ export function createSupplierInjector({
               providers,
               onDelta: pushDelta,
               onReasoning: pushReasoning,
+              onUsage: u => trackUsage(u, u?.genMs, answer.length + reasoningFull.length),
               onConnected,
               onKeepalive,
             })
@@ -684,18 +725,30 @@ export function createSupplierInjector({
         const maxToolTurns = clampInt(
           payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
           1,
-          200,
+          500,
           DEFAULT_CHAT_TOOL_TURNS,
         )
         const streamIdleMs = Math.min(240_000, chatTimeoutMs)
         let endedOnTools = false
         let emptyRetries = 0
         let lengthRetries = 0
+        let syntaxRetries = 0
         let systemOverride = systemPrompt
         let lastToolProgressAt = 0
         let currentRoundTurn = toolTurnOffset
         let activeToolRes = null
         let activeToolResults = []
+
+        undoSnapshotsFn = () => {
+          try {
+            const snaps = executor.getSnapshots?.() || []
+            if (!snaps.length) return []
+            saveTurnUndo(convId, id, snaps, chatDir)
+            return snaps.map(s => s.relPath)
+          } catch {
+            return []
+          }
+        }
 
         saveCheckpointFn = (includePendingTools = false) => {
           try {
@@ -764,6 +817,7 @@ export function createSupplierInjector({
               onKeepalive,
             })
             systemOverride = systemPrompt
+            trackUsage(res.usage, res.genMs, (res.text?.length || 0) + (res.reasoning?.length || 0))
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
               imagesStripped = true
@@ -812,6 +866,31 @@ export function createSupplierInjector({
               appendContinuationUserMessage(provider.protocol, protocolMessages, res.text || '', 'Yanıt çıktı sınırında kesildi; kaldığın yerden devam et ve kalan dosya veya adımları tamamla.')
               saveCheckpointFn()
               continue
+            }
+            if (toolsMode === 'full' && mixCfg.autoSyntaxCheck !== false && !controller.signal.aborted && syntaxRetries < 2 && turn < maxToolTurns) {
+              const syn = await executor.verifyModifiedSyntax?.()
+              if (syn?.checked?.length) {
+                const synEvId = `${toolTurnOffset + turn}_verify_syntax`
+                await emitToolEvent({
+                  id: synEvId,
+                  name: 'verify_syntax',
+                  args: { path: syn.checked.join(', ') },
+                  status: syn.errors.length ? 'error' : 'ok',
+                  summary: syn.errors.length ? `${syn.errors.length} hata` : `${syn.checked.length} dosya temiz`,
+                })
+                if (syn.errors.length) {
+                  syntaxRetries += 1
+                  const errDetail = syn.errors.map(e => `- ${e.path}: ${e.message}`).join('\n')
+                  appendContinuationUserMessage(
+                    provider.protocol,
+                    protocolMessages,
+                    res.text || '',
+                    `[Otomatik Sözdizimi Doğrulaması Başarısız] Değiştirdiğin dosyalarda sözdizimi hatası yakalandı:\n${errDetail}\nLütfen hatayı düzeltip doğrulamayı tamamla.`,
+                  )
+                  saveCheckpointFn()
+                  continue
+                }
+              }
             }
             endedOnTools = false
             break
@@ -879,8 +958,14 @@ export function createSupplierInjector({
       recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
       deleteTurnCheckpoint(convId, id, chatDir)
       if (resumeTurnId && resumeTurnId !== id) deleteTurnCheckpoint(convId, resumeTurnId, chatDir)
-      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
-      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
+      const usageMeta = buildUsageMeta()
+      const undoFiles = typeof undoSnapshotsFn === 'function' ? undoSnapshotsFn() : []
+      const completeMeta = {
+        ...(usageMeta ? { usage: usageMeta } : {}),
+        ...(undoFiles.length ? { undoFiles } : {}),
+      }
+      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify(completeMeta)}) ? 1 : 0`).catch(() => {})
+      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(usageMeta ? { usage: usageMeta } : {}) }
     } catch (error) {
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
@@ -890,16 +975,22 @@ export function createSupplierInjector({
       if (typeof saveCheckpointFn === 'function') {
         saveCheckpointFn(true)
       }
+      const usageMeta = buildUsageMeta()
+      const undoFiles = typeof undoSnapshotsFn === 'function' ? undoSnapshotsFn() : []
+      const failMeta = {
+        ...(usageMeta ? { usage: usageMeta } : {}),
+        ...(undoFiles.length ? { undoFiles } : {}),
+      }
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === 'Kullanıcı üretimi durdurdu'
       if (userStopped) {
-        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(failMeta)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {
         const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || 'İstek iptal edildi veya zaman aşımına uğradı') : (error?.message || error)
         const message = redact(rawErr)
         recordFailure(ref, message, healthStore)
-        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}, ${JSON.stringify(failMeta)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
       }
     } finally {

@@ -41,7 +41,10 @@ function normalizeTurn(raw) {
     pending: false,
     error: raw.error ? String(raw.error).slice(0, 2000) : null,
     stopped: Boolean(raw.stopped),
-    ...(Array.isArray(raw.tools) ? { tools: raw.tools.slice(0, 300) } : {}),
+    ...(Array.isArray(raw.tools) ? { tools: raw.tools.slice(0, 600) } : {}),
+    ...(raw.usage && typeof raw.usage === 'object' ? { usage: raw.usage } : {}),
+    ...(Array.isArray(raw.undoFiles) && raw.undoFiles.length ? { undoFiles: raw.undoFiles.slice(0, 60) } : {}),
+    ...(raw.reverted ? { reverted: true } : {}),
   }
 }
 
@@ -142,6 +145,69 @@ export function deleteTurnCheckpoint(convId, turnId, chatDir = defaultChatDir())
     return true
   } catch {
     return false
+  }
+}
+
+const MAX_UNDO_PER_CONV = 15
+
+function undoFilePath(convId, turnId, chatDir = defaultChatDir()) {
+  const safeConv = sanitizeConversationId(convId)
+  const cleanTurn = String(turnId || '').trim()
+  if (!safeConv || !/^[a-zA-Z0-9_-]{3,80}$/.test(cleanTurn)) return null
+  return join(chatDir, `${safeConv}.undo-${cleanTurn}.json`)
+}
+
+export function saveTurnUndo(convId, turnId, snapshots, chatDir = defaultChatDir()) {
+  const file = undoFilePath(convId, turnId, chatDir)
+  if (!file || !Array.isArray(snapshots) || !snapshots.length) return false
+  try {
+    mkdirSync(chatDir, { recursive: true })
+    writeAtomicJson(file, JSON.stringify({ files: snapshots, savedAt: Date.now() }))
+    const safeConv = sanitizeConversationId(convId)
+    const prefix = `${safeConv}.undo-`
+    const files = readdirSync(chatDir)
+      .filter(f => f.startsWith(prefix) && f.endsWith('.json'))
+      .map(f => {
+        const full = join(chatDir, f)
+        try { return { full, mtime: statSync(full).mtimeMs } } catch { return { full, mtime: 0 } }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+    for (const stale of files.slice(MAX_UNDO_PER_CONV)) {
+      try { unlinkSync(stale.full) } catch {}
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function applyTurnUndo(convId, turnId, chatDir = defaultChatDir()) {
+  const file = undoFilePath(convId, turnId, chatDir)
+  if (!file || !existsSync(file)) {
+    return { ok: false, error: 'Bu tur için geri alma yedeği bulunamadı', restored: [], removed: [] }
+  }
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    const entries = Array.isArray(raw?.files) ? raw.files : []
+    const restored = []
+    const removed = []
+    for (const entry of entries) {
+      if (!entry?.absPath) continue
+      if (!entry.existed) {
+        if (existsSync(entry.absPath)) {
+          unlinkSync(entry.absPath)
+          removed.push(entry.relPath || entry.absPath)
+        }
+      } else {
+        mkdirSync(join(entry.absPath, '..'), { recursive: true })
+        writeFileSync(entry.absPath, String(entry.beforeContent ?? ''), 'utf8')
+        restored.push(entry.relPath || entry.absPath)
+      }
+    }
+    try { unlinkSync(file) } catch {}
+    return { ok: true, restored, removed }
+  } catch (err) {
+    return { ok: false, error: `Geri alma başarısız: ${err?.message || err}`, restored: [], removed: [] }
   }
 }
 

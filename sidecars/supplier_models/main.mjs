@@ -252,25 +252,25 @@ async function tick() {
       makeSwitch('swarmMix', 'Swarm Modunda Harici Ajanlar', 'Swarm / çoklu ajan görevlerinde harici alt ajanlara iş dağıtır', Boolean(mix.swarmMix)),
       makeSwitch('useAgentsMd', 'AGENTS.md Kurallarını Otomatik Yükle', '~/.gemini/AGENTS.md ve aktif klasör kurallarını sistem promptuna ekler', Boolean(mix.useAgentsMd)),
       makeSwitch('allowOutsideWorkspace', 'Proje Dışında Tam Araç Yetkisi', 'Klasör açık olmasa da (veya proje dışı @ dosya yollarında) tüm dosya ve komut araçlarına izin verir', Boolean(mix.allowOutsideWorkspace)),
+      makeSwitch('autoSyntaxCheck', 'Otomatik Sözdizimi Doğrulaması', 'Değiştirilen .py / .js / .mjs / .json dosyalarını yanıt bitmeden otomatik doğrular', mix.autoSyntaxCheck !== false),
       makeSegmentRow('chatToolsMode', 'Doğrudan Araç Yetkisi', 'Sohbette harici model seçildiğinde geçerlidir', [
         ['off', 'Kapalı'],
         ['web_readonly', 'Web + Salt Okunur'],
         ['full', 'Web + Okuma/Yazma'],
       ], mix.chatToolsMode || 'web_readonly'),
       makeSegmentRow('chatMaxToolTurns', 'Maksimum Araç Adımı', 'Tek yanıt içindeki en fazla araç turu sayısı', [
-        [15, '15 Adım'],
         [30, '30 Adım'],
         [60, '60 Adım'],
-        [100, '100 Adım'],
         [150, '150 Adım'],
-        [200, '200 Adım'],
+        [300, '300 Adım'],
+        [500, '500 Adım'],
       ], mix.chatMaxToolTurns || 30),
       makeSegmentRow('chatTimeoutSec', 'Yanıt Zaman Aşımı', 'Toplam çalışma süresi üst limiti', [
         [600, '10 dk'],
-        [1200, '20 dk'],
         [1800, '30 dk'],
-        [2700, '45 dk'],
         [3600, '60 dk'],
+        [5400, '90 dk'],
+        [7200, '120 dk'],
       ], mix.chatTimeoutSec || 600),
     )
     const sysEl = document.getElementById('sysPrompt')
@@ -412,6 +412,7 @@ if (isMain) {
           ...(data?.chatTimeoutSec !== undefined ? { chatTimeoutSec: data.chatTimeoutSec } : {}),
           ...(typeof data?.useAgentsMd === 'boolean' ? { useAgentsMd: data.useAgentsMd } : {}),
           ...(typeof data?.allowOutsideWorkspace === 'boolean' ? { allowOutsideWorkspace: data.allowOutsideWorkspace } : {}),
+          ...(typeof data?.autoSyntaxCheck === 'boolean' ? { autoSyntaxCheck: data.autoSyntaxCheck } : {}),
           ...(typeof data?.customSystemPrompt === 'string' ? { customSystemPrompt: data.customSystemPrompt } : {}),
         })
         injector.syncMixConfig()

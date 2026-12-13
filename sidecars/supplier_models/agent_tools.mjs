@@ -179,6 +179,29 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           required: ['path'],
         },
       },
+      {
+        name: 'read_files',
+        description: 'Read 1-8 workspace files in a single tool call (up to 64 KB total). Reduces round trips when inspecting multiple related files.',
+        parameters: {
+          type: 'object',
+          properties: {
+            files: {
+              type: 'array',
+              description: 'List of files to read ({ path, startLine?, endLine? }, max 8 items).',
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'string', description: 'Relative or allowed file path.' },
+                  startLine: { type: 'integer', description: '1-based start line (default 1).' },
+                  endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 399).' },
+                },
+                required: ['path'],
+              },
+            },
+          },
+          required: ['files'],
+        },
+      },
     )
 
     if (mode === 'workspace_write') {
@@ -353,11 +376,47 @@ export function createToolExecutor({
   const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace })
   const resolveTarget = (target = '.') => resolveSafePath(rootReal, target, { allowOutside })
   const filesModified = new Set()
+  const unverifiedFiles = new Set()
   const originalSnapshots = new Map()
+  const snapshotAbsPaths = new Map()
 
   const captureSnapshot = (absPath, relPath) => {
+    snapshotAbsPaths.set(relPath, absPath)
     if (originalSnapshots.has(relPath)) return
     originalSnapshots.set(relPath, existsSync(absPath) ? readFileSync(absPath, 'utf8') : null)
+  }
+
+  const readOneFile = (rawPath, startLine, endLine, budgetBytes = MAX_READ_BYTES) => {
+    if (!rawPath) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol', bytes: 0 }
+    const { absPath, relPath } = resolveTarget(rawPath)
+    if (!existsSync(absPath)) {
+      return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: 'Dosya yok', bytes: 0 }
+    }
+    const st = statSync(absPath)
+    if (!st.isFile()) return { ok: false, output: `Error: ${relPath} bir klasördür; dosya yerine list_dir kullanın.`, summary: 'Dosya değil', bytes: 0 }
+    const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
+    const start = clamp(startLine, 1, Math.max(1, lines.length), 1)
+    const maxAllowedEnd = Math.min(lines.length, start + MAX_READ_LINES - 1)
+    const defaultEnd = Math.min(lines.length, start + DEFAULT_READ_LINES - 1)
+    const end = clamp(endLine, start, maxAllowedEnd, defaultEnd)
+    let out = ''
+    let lastRead = start - 1
+    for (let i = start; i <= end; i++) {
+      const line = `${i}: ${lines[i - 1]}\n`
+      if (out.length + line.length > budgetBytes) {
+        out += `... [truncated at ${budgetBytes} bytes, read up to line ${i - 1}; use startLine=${i} to continue]\n`
+        break
+      }
+      out += line
+      lastRead = i
+    }
+    const effectiveEnd = Math.max(start, lastRead)
+    return {
+      ok: true,
+      output: `File ${relPath} (lines ${start}-${effectiveEnd} of ${lines.length}):\n${out}`,
+      summary: `${relPath} L${start}-${effectiveEnd}`,
+      bytes: out.length,
+    }
   }
 
   async function execute(name, args = {}) {
@@ -491,31 +550,33 @@ export function createToolExecutor({
       }
 
       if (name === 'read_file') {
-        if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
-        const { absPath, relPath } = resolveTarget(args.path)
-        if (!existsSync(absPath)) {
-          return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: 'Dosya yok' }
-        }
-        const st = statSync(absPath)
-        if (!st.isFile()) return { ok: false, output: `Error: ${relPath} bir klasördür; dosya yerine list_dir kullanın.`, summary: 'Dosya değil' }
-        const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
-        const start = clamp(args.startLine, 1, Math.max(1, lines.length), 1)
-        const maxAllowedEnd = Math.min(lines.length, start + MAX_READ_LINES - 1)
-        const defaultEnd = Math.min(lines.length, start + DEFAULT_READ_LINES - 1)
-        const end = clamp(args.endLine, start, maxAllowedEnd, defaultEnd)
-        let out = ''
-        let lastRead = start - 1
-        for (let i = start; i <= end; i++) {
-          const line = `${i}: ${lines[i - 1]}\n`
-          if (out.length + line.length > MAX_READ_BYTES) {
-            out += `... [truncated at ${MAX_READ_BYTES} bytes, read up to line ${i - 1}; use startLine=${i} to continue]\n`
-            break
+        const res = readOneFile(args.path, args.startLine, args.endLine, MAX_READ_BYTES)
+        return { ok: res.ok, output: res.output, summary: res.summary }
+      }
+
+      if (name === 'read_files') {
+        const items = Array.isArray(args.files) ? args.files.slice(0, 8) : []
+        if (!items.length) return { ok: false, output: 'Error: files dizisi boş olamaz', summary: 'Boş liste' }
+        let remaining = MAX_READ_BYTES
+        let okCount = 0
+        const sections = []
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx] || {}
+          const perFileBudget = Math.max(2048, Math.floor(remaining / Math.max(1, items.length - idx)))
+          try {
+            const res = readOneFile(item.path, item.startLine, item.endLine, perFileBudget)
+            if (res.ok) okCount++
+            remaining = Math.max(0, remaining - res.bytes)
+            sections.push(`=== [${idx + 1}/${items.length}] ${res.summary} ===\n${res.output}`)
+          } catch (err) {
+            sections.push(`=== [${idx + 1}/${items.length}] ${String(item.path || '?')} ===\nError: ${redact(err?.message || err)}`)
           }
-          out += line
-          lastRead = i
         }
-        const effectiveEnd = Math.max(start, lastRead)
-        return { ok: true, output: `File ${relPath} (lines ${start}-${effectiveEnd} of ${lines.length}):\n${out}`, summary: `${relPath} L${start}-${effectiveEnd}` }
+        return {
+          ok: okCount > 0,
+          output: sections.join('\n\n'),
+          summary: `${okCount}/${items.length} dosya`,
+        }
       }
 
       if (name === 'write_file') {
@@ -534,6 +595,7 @@ export function createToolExecutor({
           writeFileSync(absPath, content, 'utf8')
         }
         filesModified.add(relPath)
+        unverifiedFiles.add(relPath)
         const lineCount = content ? content.split(/\r?\n/).length : 0
         const verb = append ? 'Appended to' : 'Wrote'
         const summaryVerb = append ? 'eklendi' : 'yazıldı'
@@ -579,6 +641,7 @@ export function createToolExecutor({
         }
         writeFileSync(absPath, updated, 'utf8')
         filesModified.add(relPath)
+        unverifiedFiles.add(relPath)
         const diffStats = buildCompactDiff(beforeEdit, updated)
         return {
           ok: true,
@@ -600,6 +663,7 @@ export function createToolExecutor({
         captureSnapshot(absPath, relPath)
         unlinkSync(absPath)
         filesModified.add(relPath)
+        unverifiedFiles.delete(relPath)
         return { ok: true, output: `Deleted ${relPath}.`, summary: `silindi: ${relPath}` }
       }
 
@@ -616,6 +680,7 @@ export function createToolExecutor({
         const timeout = clamp(args.timeoutMs, 5000, 300_000, 60_000)
         const startedAt = Date.now()
         const res = await execShell(command, rootReal, timeout, buildSafeEnv())
+        if (res.code === 0) unverifiedFiles.clear()
         appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: true, exitCode: res.code, ms: Date.now() - startedAt }, auditLog)
         const combined = redact([
           `exitCode: ${res.code}${res.killed ? ' (timed out)' : ''}`,
@@ -656,6 +721,61 @@ export function createToolExecutor({
     return out
   }
 
+  function getSnapshots() {
+    const out = []
+    let totalBytes = 0
+    for (const [relPath, before] of originalSnapshots.entries()) {
+      const absPath = snapshotAbsPaths.get(relPath)
+      if (!absPath) continue
+      const len = before === null ? 0 : before.length
+      if (len > 1024 * 1024 || totalBytes + len > 5 * 1024 * 1024) continue
+      totalBytes += len
+      out.push({
+        relPath,
+        absPath,
+        existed: before !== null,
+        beforeContent: before,
+      })
+    }
+    return out
+  }
+
+  async function verifyModifiedSyntax() {
+    const targets = [...unverifiedFiles]
+    unverifiedFiles.clear()
+    const checked = []
+    const errors = []
+    const runCheck = (file, args) => new Promise(resolve => {
+      const child = execFile(file, args, { cwd: rootReal, timeout: 10_000, windowsHide: true, env: buildSafeEnv() }, (err, _out, errOut) => {
+        if (err && err.code === 'ENOENT') { resolve({ skipped: true }); return }
+        resolve({ skipped: false, ok: !err, err: String(errOut || err?.message || '').trim() })
+      })
+      try { child.stdin?.end?.() } catch {}
+    })
+    for (const relPath of targets.slice(0, 15)) {
+      const absPath = snapshotAbsPaths.get(relPath)
+      if (!absPath || !existsSync(absPath)) continue
+      const ext = path.extname(relPath).toLowerCase()
+      if (ext === '.json') {
+        checked.push(relPath)
+        try { JSON.parse(readFileSync(absPath, 'utf8')) }
+        catch (err) { errors.push({ path: relPath, message: `JSON syntax error: ${err?.message || err}` }) }
+      } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+        checked.push(relPath)
+        const r = await runCheck(process.execPath, ['--check', absPath])
+        if (!r.skipped && !r.ok) errors.push({ path: relPath, message: r.err.slice(0, 600) })
+      } else if (ext === '.py') {
+        const pyCmd = process.platform === 'win32' ? 'python' : 'python3'
+        const r = await runCheck(pyCmd, ['-m', 'py_compile', absPath])
+        if (!r.skipped) {
+          checked.push(relPath)
+          if (!r.ok) errors.push({ path: relPath, message: r.err.slice(0, 600) })
+        }
+      }
+    }
+    return { checked, errors }
+  }
+
   return {
     cwd: rootReal,
     hasWorkspace,
@@ -668,5 +788,7 @@ export function createToolExecutor({
     execute,
     getModifiedFiles: () => [...filesModified],
     getFileDiffs,
+    getSnapshots,
+    verifyModifiedSyntax,
   }
 }

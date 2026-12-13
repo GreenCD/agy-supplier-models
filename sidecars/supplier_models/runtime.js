@@ -699,17 +699,51 @@
       .agy-supplier-tools[open] summary::before{transform:rotate(90deg)}
       .agy-supplier-tools-list{max-height:280px;overflow-y:auto;padding:6px 10px 8px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:17px;color:var(--muted-foreground,#71717a)}
       .agy-supplier-tool-item{display:flex;align-items:center;gap:7px;padding:1.5px 0;min-width:0}
-      .agy-supplier-tool-icon{width:13px;height:13px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,#71717a);opacity:.85}
-      .agy-supplier-tool-icon[data-status="running"]{color:#d97706;opacity:1}
-      .agy-supplier-tool-icon[data-status="error"]{color:#dc2626;opacity:1}
-      .agy-supplier-tool-verb{flex:none;color:var(--muted-foreground,#71717a)}
-      .agy-supplier-tool-target{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--foreground,inherit);opacity:.88}
-      .agy-supplier-tool-meta{flex:none;font-size:10.5px;color:var(--muted-foreground,#71717a);opacity:.85;white-space:nowrap}
+      .agy-supplier-tool-icon{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon{color:#2563eb}
+      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon{color:#16a34a}
+      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon{color:#d97706}
+      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon{color:#dc2626}
+      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon{color:#7c3aed}
+      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon{color:#0d9488}
+      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon{color:#16a34a}
+      .agy-supplier-tool-icon[data-status="running"]{color:#d97706!important}
+      .agy-supplier-tool-icon[data-status="error"]{color:#dc2626!important}
+      .agy-supplier-tool-verb{flex:none;font-size:10.5px;font-weight:500;padding:0 5px;border-radius:4px;background:var(--secondary,rgba(128,128,128,.1));color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#1d4ed8;background:rgba(37,99,235,.1)}
+      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb{color:#15803d;background:rgba(22,163,74,.1)}
+      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#b45309;background:rgba(217,119,6,.1)}
+      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#b91c1c;background:rgba(220,38,38,.1)}
+      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#6d28d9;background:rgba(124,58,237,.1)}
+      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#0f766e;background:rgba(13,148,136,.1)}
+      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#15803d;background:rgba(22,163,74,.1)}
+      @media (prefers-color-scheme: dark){
+        .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#60a5fa}
+        .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb,.agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#4ade80}
+        .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#fbbf24}
+        .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#f87171}
+        .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#a78bfa}
+        .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#2dd4bf}
+      }
+      .agy-supplier-tool-target{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:500;color:var(--foreground,inherit)}
+      .agy-supplier-tool-target[data-ext="py"]{color:#2563eb}
+      .agy-supplier-tool-target[data-ext="js"],.agy-supplier-tool-target[data-ext="mjs"],.agy-supplier-tool-target[data-ext="ts"]{color:#b45309}
+      .agy-supplier-tool-target[data-ext="cpp"],.agy-supplier-tool-target[data-ext="c"],.agy-supplier-tool-target[data-ext="h"]{color:#6d28d9}
+      @media (prefers-color-scheme: dark){
+        .agy-supplier-tool-target[data-ext="py"]{color:#93c5fd}
+        .agy-supplier-tool-target[data-ext="js"],.agy-supplier-tool-target[data-ext="mjs"],.agy-supplier-tool-target[data-ext="ts"]{color:#fcd34d}
+        .agy-supplier-tool-target[data-ext="cpp"],.agy-supplier-tool-target[data-ext="c"],.agy-supplier-tool-target[data-ext="h"]{color:#c4b5fd}
+      }
+      .agy-supplier-tool-meta{flex:none;font-size:10.5px;color:var(--muted-foreground,#71717a);opacity:.9;white-space:nowrap}
       .agy-supplier-tool-diff{flex:none;display:inline-flex;gap:4px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:600}
       .agy-supplier-tool-diff .add{color:#16a34a}
       .agy-supplier-tool-diff .del{color:#dc2626}
-      .agy-supplier-tool-exit{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:10px;padding:0 5px;border-radius:4px;background:var(--secondary,rgba(128,128,128,.14));color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-exit{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:10px;padding:0 5px;border-radius:4px;background:rgba(22,163,74,.12);color:#15803d;font-weight:500}
       .agy-supplier-tool-exit[data-ok="false"]{color:#dc2626;background:rgba(220,38,38,.12)}
+      @media (prefers-color-scheme: dark){.agy-supplier-tool-exit{color:#4ade80}.agy-supplier-tool-exit[data-ok="false"]{color:#f87171}}
+      .agy-supplier-action.agy-supplier-revert{color:#b45309;border:1px solid color-mix(in srgb,#d97706 32%,transparent);background:color-mix(in srgb,#d97706 8%,transparent);padding:1px 8px}
+      .agy-supplier-action.agy-supplier-revert:hover{background:color-mix(in srgb,#d97706 16%,transparent)}
+      .agy-supplier-revert-note{font-size:10.5px;color:var(--muted-foreground,#71717a);padding:0 4px}
       [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
@@ -1332,6 +1366,7 @@
 
   const TOOL_VERB_MAP = {
     read_file: ['Analiz edildi', 'Analiz ediliyor'],
+    read_files: ['Toplu okundu', 'Okunuyor'],
     edit_file: ['Düzenlendi', 'Düzenleniyor'],
     write_file: ['Oluşturuldu', 'Yazılıyor'],
     delete_file: ['Silindi', 'Siliniyor'],
@@ -1341,9 +1376,38 @@
     run_command: ['Çalıştırıldı', 'Çalıştırılıyor'],
     web_search: ['Web\'de arandı', 'Web\'de aranıyor'],
     web_fetch: ['İndirildi', 'İndiriliyor'],
+    verify_syntax: ['Doğrulandı', 'Doğrulanıyor'],
+  }
+
+  const TOOL_KIND_MAP = {
+    read_file: 'read',
+    read_files: 'read',
+    list_dir: 'read',
+    find_files: 'read',
+    search_files: 'read',
+    write_file: 'write',
+    edit_file: 'edit',
+    delete_file: 'delete',
+    run_command: 'cmd',
+    web_search: 'web',
+    web_fetch: 'web',
+    verify_syntax: 'verify',
+  }
+
+  function formatUsageSummary(usage) {
+    if (!usage || typeof usage !== 'object') return ''
+    const fmtK = n => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n))
+    const parts = []
+    if (usage.promptTokens > 0 || usage.completionTokens > 0) {
+      parts.push(`${fmtK(usage.promptTokens || 0)} in / ${fmtK(usage.completionTokens || 0)} out`)
+    }
+    if (usage.tokPerSec > 0) parts.push(`${usage.tokPerSec} tok/sn`)
+    else if (usage.charsPerSec > 0) parts.push(`${usage.charsPerSec} krk/sn`)
+    return parts.join(' · ')
   }
 
   function toolSvgPathFor(name) {
+    if (name === 'verify_syntax') return 'M20 6L9 17l-5-5'
     if (name === 'run_command') return 'M4 17l6-5-6-5M12 19h8'
     if (name === 'search_files' || name === 'find_files' || name === 'web_search') return 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4'
     if (name === 'list_dir') return 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z'
@@ -1383,6 +1447,7 @@
     const name = String(item?.name || 'tool')
     const status = String(item?.status || 'running')
     const isRunning = status === 'running'
+    row.setAttribute('data-kind', TOOL_KIND_MAP[name] || 'read')
     const verbs = TOOL_VERB_MAP[name]
     const verbText = verbs ? (isRunning ? verbs[1] : verbs[0]) : name
 
@@ -1393,15 +1458,21 @@
     verbEl.textContent = verbText
     row.appendChild(verbEl)
 
-    const rawArg = item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || ''
+    const batchPaths = name === 'read_files' && Array.isArray(item?.args?.files)
+      ? item.args.files.map(f => String(f?.path || '').split(/[\\/]/).pop()).filter(Boolean).slice(0, 3).join(', ')
+      : ''
+    const rawArg = batchPaths || item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || ''
     if (rawArg) {
       const targetEl = document.createElement('span')
       targetEl.className = 'agy-supplier-tool-target'
       const cleanArg = String(rawArg).trim()
-      targetEl.textContent = (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file')
+      const displayArg = (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file')
         ? cleanArg.split(/[\\/]/).pop() || cleanArg
         : cleanArg.slice(0, 64)
+      targetEl.textContent = displayArg
       targetEl.title = cleanArg
+      const extMatch = displayArg.match(/\.([a-z0-9]{1,5})$/i)
+      if (extMatch) targetEl.setAttribute('data-ext', extMatch[1].toLowerCase())
       row.appendChild(targetEl)
     }
 
@@ -1496,6 +1567,15 @@
       dur.className = 'agy-supplier-effort-note'
       dur.textContent = `· ${formatSeconds(turn.durationMs)}`
       meta.appendChild(dur)
+    }
+    if (!turn.pending && turn.usage) {
+      const usageTxt = formatUsageSummary(turn.usage)
+      if (usageTxt) {
+        const usageEl = document.createElement('span')
+        usageEl.className = 'agy-supplier-effort-note'
+        usageEl.textContent = `· ${usageTxt}`
+        meta.appendChild(usageEl)
+      }
     }
     if (turn.effort) {
       const effort = document.createElement('span')
@@ -1595,6 +1675,19 @@
         resume.setAttribute('data-agy-supplier-resume', turn.id)
         resume.textContent = 'Devam Et'
         actions.appendChild(resume)
+      }
+      if (Array.isArray(turn.undoFiles) && turn.undoFiles.length && !turn.reverted) {
+        const revertBtn = document.createElement('button')
+        revertBtn.type = 'button'
+        revertBtn.className = 'agy-supplier-action agy-supplier-revert'
+        revertBtn.setAttribute('data-agy-supplier-revert', turn.id)
+        revertBtn.textContent = `Değişiklikleri Geri Al (${turn.undoFiles.length})`
+        actions.appendChild(revertBtn)
+      } else if (turn.reverted) {
+        const revNote = document.createElement('span')
+        revNote.className = 'agy-supplier-revert-note'
+        revNote.textContent = 'Değişiklikler geri alındı'
+        actions.appendChild(revNote)
       }
       const retry = document.createElement('button')
       retry.type = 'button'
@@ -2836,7 +2929,7 @@
       }
       return true
     },
-    complete(requestId, text, convId, trace) {
+    complete(requestId, text, convId, trace, meta = null) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -2850,12 +2943,17 @@
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (meta?.usage) patch.usage = meta.usage
+      if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
+        patch.undoFiles = meta.undoFiles
+        patch.reverted = false
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
       return true
     },
-    stopped(requestId, convId) {
+    stopped(requestId, convId, meta = null) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -2869,12 +2967,17 @@
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (meta?.usage) patch.usage = meta.usage
+      if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
+        patch.undoFiles = meta.undoFiles
+        patch.reverted = false
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
       return true
     },
-    error(requestId, message, convId) {
+    error(requestId, message, convId, meta = null) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -2887,10 +2990,31 @@
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      if (meta?.usage) patch.usage = meta.usage
+      if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
+        patch.undoFiles = meta.undoFiles
+        patch.reverted = false
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
       return true
+    },
+    reverted(requestId, convId, result) {
+      const targetConvId = convId || conversationId()
+      if (result?.ok) {
+        updateTurn(requestId, { reverted: true, undoFiles: [] }, targetConvId)
+        const count = (result.restored?.length || 0) + (result.removed?.length || 0)
+        showLandingStatus(`${count} dosya tur öncesi haline geri alındı.`, false, { timeoutMs: 3500 })
+      } else {
+        const btn = document.querySelector(`[data-agy-supplier-revert="${safeEscape(requestId)}"]`)
+        if (btn) {
+          btn.disabled = false
+          btn.textContent = 'Geri Alınamadı'
+        }
+        showLandingStatus(result?.error || 'Değişiklikler geri alınamadı.', true, { timeoutMs: 4500 })
+      }
+      return Boolean(result?.ok)
     },
     setMixConfig(cfg) {
       saveMixConfigLocal(cfg)
@@ -3223,6 +3347,24 @@
       if (id) void resumeTurn(id)
       return
     }
+    const revertBtn = event.target.closest?.('[data-agy-supplier-revert]')
+    if (revertBtn) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const id = revertBtn.getAttribute('data-agy-supplier-revert')
+      if (id) {
+        revertBtn.disabled = true
+        revertBtn.textContent = 'Geri Alınıyor…'
+        try {
+          globalThis.__agySupplierBridge?.(JSON.stringify({
+            type: 'revertTurn',
+            requestId: id,
+            conversationId: conversationId(),
+          }))
+        } catch {}
+      }
+      return
+    }
     const retry = event.target.closest?.('[data-agy-supplier-retry]')
     if (retry) {
       event.preventDefault()
@@ -3393,9 +3535,10 @@
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
     heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
-    stopped: (id, convId) => hostApi.stopped(id, convId),
-    complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
-    error: (id, message, convId) => hostApi.error(id, message, convId),
+    stopped: (id, convId, meta) => hostApi.stopped(id, convId, meta),
+    complete: (id, text, convId, trace, meta) => hostApi.complete(id, text, convId, trace, meta),
+    error: (id, message, convId, meta) => hostApi.error(id, message, convId, meta),
+    reverted: (id, convId, result) => hostApi.reverted(id, convId, result),
     hydrate: (convId, record) => hostApi.hydrate(convId, record),
   }
   state.lastConversationId = conversationId()

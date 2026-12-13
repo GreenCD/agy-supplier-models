@@ -44,6 +44,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
       chatTimeoutSec: 600,
       useAgentsMd: false,
       allowOutsideWorkspace: false,
+      autoSyntaxCheck: true,
       customSystemPrompt: '',
       updatedAt: '',
     })
@@ -59,7 +60,8 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(saved.blindReviewMix, true)
     assert.equal(saved.swarmMix, false)
     assert.equal(saved.chatMaxToolTurns, 99)
-    assert.equal(saveMixConfig({ chatMaxToolTurns: 999 }, store).chatMaxToolTurns, 200)
+    assert.equal(saveMixConfig({ chatMaxToolTurns: 999 }, store).chatMaxToolTurns, 500)
+    assert.equal(saved.autoSyntaxCheck, true)
     saveMixConfig({ chatMaxToolTurns: 99 }, store)
     assert.equal(saved.chatTimeoutSec, 1200)
     assert.equal(saved.useAgentsMd, true)
