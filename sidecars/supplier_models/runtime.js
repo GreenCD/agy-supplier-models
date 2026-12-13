@@ -685,6 +685,8 @@
       .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap}
       .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
+      .agy-supplier-action.agy-supplier-resume{color:var(--primary,#2563eb);font-weight:600;border:1px solid color-mix(in srgb,var(--primary,#2563eb) 35%,transparent);background:color-mix(in srgb,var(--primary,#2563eb) 10%,transparent);padding:1px 8px}
+      .agy-supplier-action.agy-supplier-resume:hover{background:color-mix(in srgb,var(--primary,#2563eb) 18%,transparent)}
       .agy-supplier-action[disabled]{opacity:.55;cursor:default}
       .agy-supplier-thinking{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:8px;background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.1)) 55%,transparent);overflow:hidden}
       .agy-supplier-thinking summary{cursor:pointer;list-style:none;padding:6px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none}
@@ -1415,6 +1417,14 @@
         copy.textContent = 'Kopyala'
         actions.appendChild(copy)
       }
+      if (turn.stopped || turn.error) {
+        const resume = document.createElement('button')
+        resume.type = 'button'
+        resume.className = 'agy-supplier-action agy-supplier-resume'
+        resume.setAttribute('data-agy-supplier-resume', turn.id)
+        resume.textContent = 'Devam Et'
+        actions.appendChild(resume)
+      }
       const retry = document.createElement('button')
       retry.type = 'button'
       retry.className = 'agy-supplier-action'
@@ -1446,6 +1456,9 @@
     for (const turn of history) {
       if (turn.pending && !state.pending.has(turn.id)) {
         turn.pending = false
+        if (Array.isArray(turn.tools)) {
+          turn.tools = turn.tools.map(t => (t?.status === 'running' ? { ...t, status: 'error', summary: t.summary || 'kesildi' } : t))
+        }
         if (!turn.error && !turn.stopped) {
           turn.error = 'Bağlantı kesildi veya sayfa yenilendi, istek tamamlanamadı'
         }
@@ -2341,6 +2354,98 @@
     }
   }
 
+  function formatToolResumeSummary(tools) {
+    if (!Array.isArray(tools) || !tools.length) return ''
+    return tools.slice(-40).map(item => {
+      const argHint = item?.args?.query || item?.args?.url || item?.args?.path || item?.args?.pattern || item?.args?.command || ''
+      return `- ${item.name}${argHint ? `(${String(argHint).slice(0, 60)})` : ''} -> ${item.summary || item.status || 'done'}`
+    }).join('\n')
+  }
+
+  async function resumeTurn(id) {
+    if (!id || state.creating || state.pending.has(id)) return
+    if (state.pending.size >= 2) {
+      showLandingStatus('Devam eden birden fazla sağlayıcı isteği var; lütfen birinin bitmesini bekleyin veya durdurun.', true, { timeoutMs: 4000 })
+      return
+    }
+    const targetConvId = conversationId()
+    const key = historyKeyFor(targetConvId)
+    const history = readHistory(key)
+    const turn = history.find(item => item.id === id)
+    if (!turn) return
+    const model = modelByRef(turn.ref) || state.selected || { ref: turn.ref, label: turn.label }
+    const effort = turn.effort ?? state.reasoning ?? ''
+    if (!model?.ref) return
+
+    const now = Date.now()
+    turn.pending = true
+    turn.error = null
+    turn.stopped = false
+    if (Array.isArray(turn.tools)) {
+      turn.tools = turn.tools.map(t => (t?.status === 'running' ? { ...t, status: 'error', summary: t.summary || 'kesildi' } : t))
+    }
+    writeHistory(history, key)
+
+    state.pending.add(id)
+    state.requestConversations.set(id, targetConvId)
+    state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, startedAt: now, thinkStartAt: 0, lastWrite: now })
+    touchWatchdog(id, targetConvId)
+
+    const existingEl = document.querySelector(`[data-agy-supplier-turn="${safeEscape(id)}"][data-agy-supplier-conversation="${safeEscape(targetConvId)}"]`)
+    if (existingEl) {
+      existingEl.replaceWith(renderTurn(turn, { live: false, convId: targetConvId }))
+      scrollConversationToBottom()
+    } else {
+      syncTurns()
+    }
+    syncComposerGenerating()
+
+    if (!ensureBindings()) {
+      state.pending.delete(id)
+      state.requestConversations.delete(id)
+      state.liveTurns.delete(id)
+      clearRequestTimers(id)
+      syncComposerGenerating()
+      updateTurn(id, { pending: false, error: 'Sağlayıcı köprüsü bağlı değil; sidecar enjeksiyonunun tamamlanması için Antigravity\'yi yeniden başlatın.' }, targetConvId)
+      return
+    }
+
+    const detectedCwd = detectWorkspaceUri(targetConvId)
+    const contextMessages = await collectContext(turn.prompt || '[Görsel]')
+    const imgs = Array.isArray(turn.images) ? turn.images : []
+    if (imgs.length && !turn.prompt) {
+      contextMessages.push({ role: 'user', content: '', images: imgs })
+    } else if (imgs.length && contextMessages.length) {
+      contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images: imgs }
+    }
+    const payload = {
+      type: 'complete',
+      requestId: id,
+      resumeTurnId: id,
+      conversationId: targetConvId,
+      ...(detectedCwd ? { cwd: detectedCwd } : {}),
+      ref: model.ref,
+      reasoning: effort,
+      toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
+      partialAnswer: turn.answer || '',
+      partialReasoning: turn.trace || '',
+      resumeToolSummary: formatToolResumeSummary(turn.tools),
+      messages: contextMessages,
+      ...(imgs.length ? { images: imgs } : {}),
+      system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
+    }
+    try {
+      globalThis.__agySupplierBridge(JSON.stringify(payload))
+    } catch (error) {
+      state.pending.delete(id)
+      state.requestConversations.delete(id)
+      state.liveTurns.delete(id)
+      clearRequestTimers(id)
+      syncComposerGenerating()
+      updateTurn(id, { pending: false, error: `Sağlayıcı köprüsü çağrılamadı: ${error?.message || error}` }, targetConvId)
+    }
+  }
+
   async function submitCustom(composer = null) {
     const activeComposer = composer || findComposer()
     const editor = findEditor(activeComposer)
@@ -2933,6 +3038,14 @@
       if (turn?.answer) {
         void copyTextWithFallback(turn.answer).then(ok => flashButtonLabel(copy, 'Kopyalandı', 'Kopyalanamadı', 'Kopyala', ok))
       }
+      return
+    }
+    const resumeBtn = event.target.closest?.('[data-agy-supplier-resume]')
+    if (resumeBtn) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const id = resumeBtn.getAttribute('data-agy-supplier-resume')
+      if (id) void resumeTurn(id)
       return
     }
     const retry = event.target.closest?.('[data-agy-supplier-retry]')

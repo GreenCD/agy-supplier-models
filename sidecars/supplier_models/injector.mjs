@@ -4,7 +4,15 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
-import { defaultChatDir, loadChatRecord, saveChatHistory, saveChatSelection } from './chat_store.mjs'
+import {
+  defaultChatDir,
+  deleteTurnCheckpoint,
+  loadChatRecord,
+  loadTurnCheckpoint,
+  saveChatHistory,
+  saveChatSelection,
+  saveTurnCheckpoint,
+} from './chat_store.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import {
   DEFAULT_CHAT_TIMEOUT_SEC,
@@ -196,11 +204,54 @@ export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTota
 function appendContinuationUserMessage(protocol, protocolMessages, assistantText, followUpText) {
   if (protocol === 'gemini') {
     if (assistantText) protocolMessages.push({ role: 'model', parts: [{ text: assistantText }] })
-    protocolMessages.push({ role: 'user', parts: [{ text: followUpText }] })
+    const last = protocolMessages[protocolMessages.length - 1]
+    if (last?.role === 'user' && Array.isArray(last.parts)) {
+      last.parts.push({ text: followUpText })
+    } else {
+      protocolMessages.push({ role: 'user', parts: [{ text: followUpText }] })
+    }
     return
   }
   if (assistantText) protocolMessages.push({ role: 'assistant', content: assistantText })
+  if (protocol === 'anthropic') {
+    const last = protocolMessages[protocolMessages.length - 1]
+    if (last?.role === 'user' && Array.isArray(last.content)) {
+      last.content.push({ type: 'text', text: followUpText })
+      return
+    }
+    if (last?.role === 'user' && typeof last.content === 'string') {
+      last.content = `${last.content}\n\n${followUpText}`
+      return
+    }
+  }
   protocolMessages.push({ role: 'user', content: followUpText })
+}
+
+function isPlainUserTail(protocol, msg) {
+  if (!msg) return false
+  if (protocol === 'gemini') {
+    return msg.role === 'user' && Array.isArray(msg.parts) && !msg.parts.some(p => p?.functionResponse)
+  }
+  if (protocol === 'anthropic') {
+    return msg.role === 'user' && !(Array.isArray(msg.content) && msg.content.some(b => b?.type === 'tool_result'))
+  }
+  return msg.role === 'user'
+}
+
+function appendResumeDirectives(protocol, protocolMessages, partialAnswer, resumeNote) {
+  if (!protocolMessages.length) return
+  const tail = protocolMessages[protocolMessages.length - 1]
+  if (isPlainUserTail(protocol, tail)) {
+    if (partialAnswer) {
+      appendContinuationUserMessage(protocol, protocolMessages, partialAnswer, resumeNote)
+    } else if (tail && typeof tail.content === 'string' && !tail.content.includes(resumeNote)) {
+      tail.content = `${tail.content}\n\n${resumeNote}`
+    } else if (tail && Array.isArray(tail.parts)) {
+      tail.parts.push({ text: `\n\n${resumeNote}` })
+    }
+    return
+  }
+  appendContinuationUserMessage(protocol, protocolMessages, '', resumeNote)
 }
 
 function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
@@ -390,6 +441,8 @@ export function createSupplierInjector({
     if (payload.type !== 'complete') return
     const convId = String(payload.conversationId || '').slice(0, 120)
     const ref = String(payload.ref || '')
+    const resumeTurnId = String(payload.resumeTurnId || '').trim().slice(0, 80)
+    const checkpoint = resumeTurnId ? loadTurnCheckpoint(convId, resumeTurnId, chatDir) : null
     const topImages = cleanImages(payload.images)
     const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
       const imgs = cleanImages(m?.images)
@@ -402,6 +455,23 @@ export function createSupplierInjector({
     if (topImages.length && messages.length) {
       const last = messages[messages.length - 1]
       if (last.role === 'user' && !last.images?.length) last.images = topImages
+    }
+    if (resumeTurnId && !checkpoint) {
+      const fallbackPartial = String(payload.partialAnswer || '').slice(0, 60_000)
+      const toolSummary = String(payload.resumeToolSummary || '').slice(0, 12_000)
+      if (fallbackPartial || toolSummary) {
+        const lastIdx = messages.length - 1
+        const noteParts = [
+          '[Önceki yanıt yarıda kesildi; kaldığın yerden devam et. Başarılı adımları veya okuduğun dosyaları baştan yapma.]',
+          toolSummary ? `[Önceki araç adımları]\n${toolSummary}` : '',
+        ].filter(Boolean).join('\n\n')
+        if (fallbackPartial) {
+          messages.push({ role: 'assistant', content: fallbackPartial })
+          messages.push({ role: 'user', content: noteParts })
+        } else if (lastIdx >= 0 && messages[lastIdx].role === 'user') {
+          messages[lastIdx] = { ...messages[lastIdx], content: `${messages[lastIdx].content}\n\n${noteParts}` }
+        }
+      }
     }
     const hasImages = messages.some(m => m.images?.length)
     const textOnlyMessages = () => messages
@@ -429,13 +499,15 @@ export function createSupplierInjector({
     let connected = false
     let keepaliveSeen = false
     let hasToolStream = false
-    let answer = ''
-    let reasoningFull = ''
+    let answer = resumeTurnId ? String(checkpoint?.partialAnswer ?? payload.partialAnswer ?? '') : ''
+    let reasoningFull = resumeTurnId ? String(checkpoint?.partialReasoning ?? payload.partialReasoning ?? '') : ''
+    let reasoningNeedsSep = Boolean(reasoningFull)
     let pendingDelta = ''
     let pendingReasoning = ''
     let flushTimer = null
     let flushChain = Promise.resolve()
     let finished = false
+    let saveCheckpointFn = null
     const reqState = {
       id,
       ref,
@@ -507,9 +579,11 @@ export function createSupplierInjector({
     }
     const pushReasoning = delta => {
       if (!delta) return
-      reasoningFull += delta
+      const chunk = reasoningNeedsSep ? `\n\n${delta}` : delta
+      reasoningNeedsSep = false
+      reasoningFull += chunk
       reqState.reasoningChars = reasoningFull.length
-      pendingReasoning += delta
+      pendingReasoning += chunk
       scheduleFlush()
     }
 
@@ -585,9 +659,28 @@ export function createSupplierInjector({
         }
 
         const provider = resolveModelRef(ref, providers)
-        let protocolMessages = formatProtocolMessages(messages, provider.protocol)
+        const hasCheckpointMsgs = Boolean(
+          checkpoint
+          && Array.isArray(checkpoint.protocolMessages)
+          && checkpoint.protocolMessages.length
+          && checkpoint.protocol === provider.protocol,
+        )
+        let protocolMessages = hasCheckpointMsgs
+          ? checkpoint.protocolMessages.map(m => (m && typeof m === 'object' ? { ...m } : m))
+          : formatProtocolMessages(messages, provider.protocol)
         let imagesStripped = false
-        const systemPrompt = buildChatSystem(baseSystem, executor, { agentsRules })
+        const systemPrompt = (hasCheckpointMsgs && checkpoint.systemPrompt)
+          ? checkpoint.systemPrompt
+          : buildChatSystem(baseSystem, executor, { agentsRules })
+        const toolTurnOffset = hasCheckpointMsgs ? (Number(checkpoint.toolRoundOffset) || 0) : (resumeTurnId ? 1000 : 0)
+        if (hasCheckpointMsgs) {
+          appendResumeDirectives(
+            provider.protocol,
+            protocolMessages,
+            checkpoint.partialAnswer || '',
+            '[Oturum kaldığı yerden devam ediyor] Yukarıdaki son araç çıktılarından (ve yarım kalan adımdan) devam et. Zaten okuduğun dosyaları veya başarıyla yazdığın değişiklikleri tekrar baştan yapma.',
+          )
+        }
         const maxToolTurns = clampInt(
           payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
           1,
@@ -600,9 +693,40 @@ export function createSupplierInjector({
         let lengthRetries = 0
         let systemOverride = systemPrompt
         let lastToolProgressAt = 0
+        let currentRoundTurn = toolTurnOffset
+        let activeToolRes = null
+        let activeToolResults = []
+
+        saveCheckpointFn = (includePendingTools = false) => {
+          try {
+            const snapshot = protocolMessages.map(m => (m && typeof m === 'object' ? structuredClone(m) : m))
+            if (includePendingTools && activeToolRes && Array.isArray(activeToolRes.toolCalls) && activeToolRes.toolCalls.length) {
+              const padded = activeToolRes.toolCalls.map((tc, idx) => activeToolResults[idx] || {
+                id: tc.id,
+                name: tc.name,
+                ok: false,
+                output: '[Araç yürütmesi kesildi veya durduruldu — buradan devam edebilirsiniz]',
+              })
+              appendToolRoundToProtocol(provider.protocol, snapshot, activeToolRes, padded)
+            }
+            compactProtocolToolOutputs(provider.protocol, snapshot, { maxTotalChars: 200_000, keepRecent: 10, maxStaleChars: 800 })
+            saveTurnCheckpoint(convId, id, {
+              protocol: provider.protocol,
+              ref,
+              cwd: executor.cwd,
+              toolsMode,
+              systemPrompt,
+              protocolMessages: snapshot,
+              partialAnswer: answer,
+              partialReasoning: reasoningFull,
+              toolRoundOffset: currentRoundTurn,
+            }, chatDir)
+          } catch {}
+        }
 
         for (let turn = 1; turn <= maxToolTurns; turn++) {
-          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          currentRoundTurn = toolTurnOffset + turn
+          if (turn > 1 || hasCheckpointMsgs) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
           const turnHadAnswerBefore = answer.length > 0
           const onTurnDelta = d => {
@@ -679,13 +803,14 @@ export function createSupplierInjector({
               if (!answer.trim()) {
                 throw new Error('Sağlayıcı modeli geçerli bir yanıt veya araç çağrısı üretmeden akışı sonlandırdı (üst akış duraksaması veya zaman aşımı).')
               }
-              pushDelta('\n\n> [Uyarı: Sağlayıcı sonraki adımda boş yanıt döndürdü; farklı bir model seçip "Yeniden Dene" ile devam edebilirsiniz.]')
+              pushDelta('\n\n> [Uyarı: Sağlayıcı sonraki adımda boş yanıt döndürdü; "Devam Et" veya "Yeniden Dene" ile sürdürebilirsiniz.]')
               endedOnTools = false
               break
             }
             if ((res.finishReason === 'length' || res.finishReason === 'max_tokens' || res.finishReason === 'MAX_TOKENS') && lengthRetries < 2 && turn < maxToolTurns) {
               lengthRetries += 1
               appendContinuationUserMessage(provider.protocol, protocolMessages, res.text || '', 'Yanıt çıktı sınırında kesildi; kaldığın yerden devam et ve kalan dosya veya adımları tamamla.')
+              saveCheckpointFn()
               continue
             }
             endedOnTools = false
@@ -694,15 +819,23 @@ export function createSupplierInjector({
           emptyRetries = 0
           endedOnTools = true
 
-          const toolResults = []
+          activeToolRes = res
+          activeToolResults = []
           for (const tc of res.toolCalls) {
-            const evId = `${turn}_${tc.id || tc.name}`
+            if (controller.signal.aborted) break
+            const evId = `${toolTurnOffset + turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
-            toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
+            activeToolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
-          appendToolRoundToProtocol(provider.protocol, protocolMessages, res, toolResults)
+          if (controller.signal.aborted) {
+            throw controller.signal.reason || new Error('İstek iptal edildi')
+          }
+          appendToolRoundToProtocol(provider.protocol, protocolMessages, res, activeToolResults)
+          activeToolRes = null
+          activeToolResults = []
+          saveCheckpointFn()
         }
 
         if (endedOnTools && !controller.signal.aborted) {
@@ -737,6 +870,8 @@ export function createSupplierInjector({
       pendingReasoning = ''
       await flushChain.catch(() => {})
       recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
+      deleteTurnCheckpoint(convId, id, chatDir)
+      if (resumeTurnId && resumeTurnId !== id) deleteTurnCheckpoint(convId, resumeTurnId, chatDir)
       await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
       lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
     } catch (error) {
@@ -745,6 +880,9 @@ export function createSupplierInjector({
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
+      if (typeof saveCheckpointFn === 'function') {
+        saveCheckpointFn(true)
+      }
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === 'Kullanıcı üretimi durdurdu'
       if (userStopped) {

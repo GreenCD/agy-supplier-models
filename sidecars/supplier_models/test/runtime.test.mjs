@@ -1077,4 +1077,41 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env2.sandbox.__agySupplier.state().pendingReasoning, 'high')
     env2.cleanup()
   })
+
+  it('renders Devam Et button on stopped/errored turns and resumes in-place preserving partial answer, trace, and tools', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('devam edilecek görev')
+    const reqId = env.bridgeCalls[0].requestId
+
+    env.sandbox.__agySupplierHost.reasoning(reqId, '40k ön analiz', 'convA')
+    env.sandbox.__agySupplierHost.toolEvent(reqId, { id: '1_t1', name: 'read_file', args: { path: 'app.js' }, status: 'ok', summary: 'app.js L1-200' }, 'convA')
+    env.sandbox.__agySupplierHost.delta(reqId, 'Birinci bölüm tamam.', 'convA')
+    env.sandbox.__agySupplierHost.error(reqId, 'Bağlantı kesildi veya sayfa yenilendi, istek tamamlanamadı', 'convA')
+
+    const resumeBtn = env.doc.querySelector(`[data-agy-supplier-resume="${reqId}"]`)
+    assert.ok(resumeBtn)
+    assert.equal(resumeBtn.textContent, 'Devam Et')
+
+    env.bridgeCalls.length = 0
+    env.clickEl(resumeBtn)
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].requestId, reqId)
+    assert.equal(env.bridgeCalls[0].resumeTurnId, reqId)
+    assert.equal(env.bridgeCalls[0].partialAnswer, 'Birinci bölüm tamam.')
+    assert.equal(env.bridgeCalls[0].partialReasoning, '40k ön analiz')
+    assert.match(env.bridgeCalls[0].resumeToolSummary, /read_file\(app\.js\)/)
+    assert.ok(env.sandbox.__agySupplier.state().pending.includes(reqId))
+
+    env.sandbox.__agySupplierHost.delta(reqId, '\n\nKaldığı yerden devam edildi.', 'convA')
+    env.sandbox.__agySupplierHost.complete(reqId, 'Birinci bölüm tamam.\n\nKaldığı yerden devam edildi.', 'convA', '40k ön analiz')
+    assert.equal(env.sandbox.__agySupplier.state().pending.length, 0)
+    assert.equal(env.doc.querySelector(`[data-agy-supplier-resume="${reqId}"]`), null)
+    const bodyText = env.doc.querySelector(`[data-agy-supplier-turn="${reqId}"] .agy-supplier-body`).innerHTML
+    assert.match(bodyText, /Birinci bölüm tamam/)
+    assert.match(bodyText, /Kaldığı yerden devam edildi/)
+    env.cleanup()
+  })
 })

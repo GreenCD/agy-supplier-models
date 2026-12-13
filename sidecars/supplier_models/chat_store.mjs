@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -41,7 +41,7 @@ function normalizeTurn(raw) {
     pending: false,
     error: raw.error ? String(raw.error).slice(0, 2000) : null,
     stopped: Boolean(raw.stopped),
-    ...(Array.isArray(raw.tools) ? { tools: raw.tools.slice(0, 120) } : {}),
+    ...(Array.isArray(raw.tools) ? { tools: raw.tools.slice(0, 300) } : {}),
   }
 }
 
@@ -88,6 +88,61 @@ export function saveChatHistory(convId, turns, chatDir = defaultChatDir()) {
   mkdirSync(chatDir, { recursive: true })
   writeAtomicJson(file, JSON.stringify(record, null, 2))
   return record
+}
+
+const MAX_CHECKPOINTS_PER_CONV = 10
+
+function checkpointFilePath(convId, turnId, chatDir = defaultChatDir()) {
+  const safeConv = sanitizeConversationId(convId)
+  const cleanTurn = String(turnId || '').trim()
+  if (!safeConv || !/^[a-zA-Z0-9_-]{3,80}$/.test(cleanTurn)) return null
+  return join(chatDir, `${safeConv}.cp-${cleanTurn}.json`)
+}
+
+export function saveTurnCheckpoint(convId, turnId, checkpoint, chatDir = defaultChatDir()) {
+  const file = checkpointFilePath(convId, turnId, chatDir)
+  if (!file || !checkpoint || typeof checkpoint !== 'object') return false
+  try {
+    mkdirSync(chatDir, { recursive: true })
+    writeAtomicJson(file, JSON.stringify({ ...checkpoint, savedAt: Date.now() }))
+    const safeConv = sanitizeConversationId(convId)
+    const prefix = `${safeConv}.cp-`
+    const files = readdirSync(chatDir)
+      .filter(f => f.startsWith(prefix) && f.endsWith('.json'))
+      .map(f => {
+        const full = join(chatDir, f)
+        try { return { full, mtime: statSync(full).mtimeMs } } catch { return { full, mtime: 0 } }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+    for (const stale of files.slice(MAX_CHECKPOINTS_PER_CONV)) {
+      try { unlinkSync(stale.full) } catch {}
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function loadTurnCheckpoint(convId, turnId, chatDir = defaultChatDir()) {
+  const file = checkpointFilePath(convId, turnId, chatDir)
+  if (!file || !existsSync(file)) return null
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    return raw && typeof raw === 'object' ? raw : null
+  } catch {
+    return null
+  }
+}
+
+export function deleteTurnCheckpoint(convId, turnId, chatDir = defaultChatDir()) {
+  const file = checkpointFilePath(convId, turnId, chatDir)
+  if (!file) return false
+  try {
+    if (existsSync(file)) unlinkSync(file)
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function saveChatSelection(convId, selectionRef, chatDir = defaultChatDir()) {

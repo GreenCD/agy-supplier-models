@@ -114,6 +114,24 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           res.end('data: [DONE]\n\n')
           return
         }
+        if (text === 'checkpoint-resume-flow') {
+          const hasTool = parsed.messages.some(m => m.role === 'tool' && String(m.content || '').includes('WORLD_FROM_FILE'))
+          const hasResume = parsed.messages.some(m => m.role === 'user' && String(m.content || '').includes('Oturum kaldığı yerden devam ediyor'))
+          if (!hasTool) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.end('data: {"choices":[{"delta":{"reasoning_content":"THINK_PART_1","tool_calls":[{"index":0,"id":"cp_tc1","function":{"name":"read_file","arguments":"{\\"path\\":\\"hello.txt\\"}"}}]}}]}\n\ndata: [DONE]\n\n')
+            return
+          }
+          if (!hasResume) {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'upstream dropped after tool round' } }))
+            return
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"reasoning_content":"THINK_PART_2","content":"RESUMED_WITH_TOOL_STATE"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'tools-chat') {
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           if (!parsed.messages.some(m => m.role === 'tool')) {
@@ -693,5 +711,61 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(targetPage({ type: 'page', url: 'http://127.0.0.1:61468/c/abc' }), true)
     assert.equal(targetPage({ type: 'page', url: 'https://127.0.0.1:443/c/abc' }), true)
     assert.equal(targetPage({ type: 'page', url: 'http://example.com/c/abc' }), false)
+  })
+
+  it('persists tool-level protocol checkpoint on failure and resumes seamlessly via resumeTurnId without re-running completed tools', async () => {
+    const cpWork = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cp-work-'))
+    fs.writeFileSync(path.join(cpWork, 'hello.txt'), 'WORLD_FROM_FILE\n', 'utf8')
+    evalLog.length = 0
+
+    // 1. Initial call executes read_file (tool turn 1), then fails at turn 2 -> checkpoint saved on disk
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_cp_1',
+          conversationId: 'convCp1',
+          cwd: cpWork,
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'checkpoint-resume-flow' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.ok(evalLog.some(x => x.kind === 'error' && x.expr.includes('upstream dropped')))
+    const { loadTurnCheckpoint } = await import('../chat_store.mjs')
+    const testChatDir = path.join(tmpAppData, 'chat-history')
+    const savedCp = loadTurnCheckpoint('convCp1', 'r_cp_1', testChatDir)
+    assert.ok(savedCp)
+    assert.ok(savedCp.protocolMessages.some(m => m.role === 'tool' && String(m.content).includes('WORLD_FROM_FILE')))
+
+    // 2. Resume with resumeTurnId restores saved protocolMessages + skips completed read_file, then deletes checkpoint on finish
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_cp_1',
+          resumeTurnId: 'r_cp_1',
+          conversationId: 'convCp1',
+          cwd: cpWork,
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          partialReasoning: 'THINK_PART_1',
+          messages: [{ role: 'user', content: 'checkpoint-resume-flow' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('RESUMED_WITH_TOOL_STATE')))
+    assert.equal(evalLog.some(x => x.expr.includes('toolEvent') && x.expr.includes('cp_tc1')), false)
+    assert.equal(loadTurnCheckpoint('convCp1', 'r_cp_1', testChatDir), null)
+
+    fs.rmSync(cpWork, { recursive: true, force: true })
   })
 })
