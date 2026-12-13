@@ -42,6 +42,8 @@
     lastConversationId: '',
     bridgeReady: false,
     creating: false,
+    scrollLockedByUser: false,
+    autoScrolling: false,
   }
 
   const conversationId = () => {
@@ -138,12 +140,59 @@
     if (!raw) return ''
     return raw.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
   }
+  function uriCompareKey(uri) {
+    return normalizeFileUri(uri).replace(/^file:\/\/\/([a-zA-Z]):/i, (_, d) => `file:///${d.toLowerCase()}:`).replace(/\/+$/, '')
+  }
   function findReduxStore() {
     for (const anchor of candidateAnchors()) {
       const store = fiberValue(anchor, value => typeof value?.store?.getState === 'function')?.store
       if (store) return store
     }
     return null
+  }
+  function findMatchingProjectId(wsUri) {
+    const target = uriCompareKey(wsUri)
+    if (!target) return ''
+    const store = findReduxStore()
+    if (!store) return ''
+    try {
+      const projects = Array.isArray(store.getState?.()?.sidebarProjects?.projects)
+        ? store.getState().sidebarProjects.projects
+        : []
+      for (const p of projects) {
+        if (!p?.id || !Array.isArray(p.folderUris)) continue
+        if (p.folderUris.some(u => uriCompareKey(u) === target)) return String(p.id)
+      }
+    } catch {}
+    return ''
+  }
+  function resolveProjectIdForConversation(convId, wsUri = '') {
+    try {
+      const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search || '').get('project') : ''
+      if (urlProject && urlProject !== 'outside-of-project') return urlProject
+    } catch {}
+    const store = findReduxStore()
+    if (store) {
+      try {
+        const s = store.getState?.()
+        const newProj = convId ? s?.newConvoWorkspace?.projectIdsByCascadeId?.[convId] : ''
+        if (newProj && newProj !== 'outside-of-project') return String(newProj)
+        const summary = convId ? s?.trajectorySummaries?.summaries?.[convId] : null
+        const metaProj = summary?.trajectoryMetadata?.projectId || summary?.annotations?.projectId
+        if (metaProj && metaProj !== 'outside-of-project') return String(metaProj)
+        if (!hasConversationView() || !convId || isLandingRoute(convId)) {
+          const picked = detectSelectedLandingProject()
+          if (picked.projectId) return picked.projectId
+        }
+        const sumWorkspaces = summary?.workspaces || summary?.trajectoryMetadata?.workspaces || []
+        const candidateWs = wsUri || sumWorkspaces?.[0]?.workspaceFolderAbsoluteUri || (convId ? state.landingWorkspaces.get(convId) : '')
+        if (candidateWs && (sumWorkspaces.length > 0 || (convId && state.landingWorkspaces.has(convId)))) {
+          const matched = findMatchingProjectId(candidateWs)
+          if (matched) return matched
+        }
+      } catch {}
+    }
+    return wsUri ? findMatchingProjectId(wsUri) : ''
   }
   function detectSelectedLandingProject() {
     const store = findReduxStore()
@@ -336,11 +385,20 @@
     const router = nativeRouter()
     if (!service?.startCascade || !router?.navigate) throw new Error('Bu sayfada otomatik oturum oluşturulamıyor')
     const id = crypto.randomUUID()
-    const { projectId, workspaceUris } = detectSelectedLandingProject()
+    const picked = detectSelectedLandingProject()
+    const projectId = picked.projectId
+    const workspaceUris = picked.workspaceUris
     if (workspaceUris.length) state.landingWorkspaces.set(id, workspaceUris[0])
     if (selectionRef) {
       try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
       syncSelectionToBridge(id, selectionRef)
+    }
+    const store = findReduxStore()
+    if (store && projectId) {
+      try { store.dispatch({ type: 'newConvoWorkspace/setProjectIdForConvo', payload: { cascadeId: id, projectId } }) } catch {}
+      if (workspaceUris.length) {
+        try { store.dispatch({ type: 'newConvoWorkspace/setWorkspaceUrisForConvo', payload: { cascadeId: id, workspaceUris } }) } catch {}
+      }
     }
     await service.startCascade({
       cascadeId: id,
@@ -361,8 +419,13 @@
       if (hasConversationView()) {
         await new Promise(resolve => setTimeout(resolve, 250))
         const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-        if (title && typeof service.updateConversationAnnotations === 'function') {
-          try { await service.updateConversationAnnotations([id], { title }, true) } catch {}
+        if ((title || projectId) && typeof service.updateConversationAnnotations === 'function') {
+          try {
+            await service.updateConversationAnnotations([id], {
+              ...(title ? { title } : {}),
+              ...(projectId ? { projectId } : {}),
+            }, true)
+          } catch {}
         }
         return id
       }
@@ -629,16 +692,24 @@
       [data-agy-supplier-chat-tools]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 7px;font-size:11px;line-height:15px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-chat-tools]:hover{color:var(--foreground,inherit)}
       [data-agy-supplier-chat-tools][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-      .agy-supplier-tools{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.2));border-radius:8px;background:var(--secondary,rgba(128,128,128,.06));overflow:hidden}
-      .agy-supplier-tools summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;gap:6px;user-select:none}
+      .agy-supplier-tools{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.2));border-radius:10px;background:var(--secondary,rgba(128,128,128,.06));overflow:hidden}
+      .agy-supplier-tools summary{cursor:pointer;list-style:none;padding:6px 10px;font-size:11.5px;line-height:17px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;gap:6px;user-select:none;font-weight:500}
       .agy-supplier-tools summary::-webkit-details-marker{display:none}
       .agy-supplier-tools summary::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
       .agy-supplier-tools[open] summary::before{transform:rotate(90deg)}
-      .agy-supplier-tools-list{padding:4px 9px 7px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:3px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
-      .agy-supplier-tool-item{display:flex;align-items:center;gap:6px}
-      .agy-supplier-tool-dot{width:6px;height:6px;border-radius:50%;flex:none;background:#d97706}
-      .agy-supplier-tool-dot[data-status="ok"]{background:#16a34a}
-      .agy-supplier-tool-dot[data-status="error"]{background:#dc2626}
+      .agy-supplier-tools-list{max-height:280px;overflow-y:auto;padding:6px 10px 8px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:17px;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-item{display:flex;align-items:center;gap:7px;padding:1.5px 0;min-width:0}
+      .agy-supplier-tool-icon{width:13px;height:13px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,#71717a);opacity:.85}
+      .agy-supplier-tool-icon[data-status="running"]{color:#d97706;opacity:1}
+      .agy-supplier-tool-icon[data-status="error"]{color:#dc2626;opacity:1}
+      .agy-supplier-tool-verb{flex:none;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-target{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--foreground,inherit);opacity:.88}
+      .agy-supplier-tool-meta{flex:none;font-size:10.5px;color:var(--muted-foreground,#71717a);opacity:.85;white-space:nowrap}
+      .agy-supplier-tool-diff{flex:none;display:inline-flex;gap:4px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:600}
+      .agy-supplier-tool-diff .add{color:#16a34a}
+      .agy-supplier-tool-diff .del{color:#dc2626}
+      .agy-supplier-tool-exit{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:10px;padding:0 5px;border-radius:4px;background:var(--secondary,rgba(128,128,128,.14));color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-exit[data-ok="false"]{color:#dc2626;background:rgba(220,38,38,.12)}
       [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
@@ -1238,21 +1309,132 @@
     return containers
   }
 
-  function isNearBottom(threshold = 120) {
+  function isNearBottom(threshold = 80) {
+    if (state.scrollLockedByUser) return false
     const containers = getScrollContainers()
     if (!containers.length) return true
-    for (const c of containers) {
-      const clientH = c.clientHeight || 0
-      if (!clientH || !c.scrollHeight) continue
-      if (c.scrollHeight - c.scrollTop - clientH <= threshold) return true
-    }
-    return false
+    const overflowing = containers.filter(c => (c.scrollHeight || 0) > (c.clientHeight || 0) + 4)
+    if (!overflowing.length) return true
+    const primary = overflowing[0]
+    return (primary.scrollHeight - primary.scrollTop - primary.clientHeight) <= threshold
   }
 
   function scrollConversationToBottom() {
-    for (const c of getScrollContainers()) {
-      c.scrollTop = c.scrollHeight
+    state.autoScrolling = true
+    try {
+      for (const c of getScrollContainers()) {
+        c.scrollTop = c.scrollHeight
+      }
+    } finally {
+      state.autoScrolling = false
     }
+  }
+
+  const TOOL_VERB_MAP = {
+    read_file: ['Analiz edildi', 'Analiz ediliyor'],
+    edit_file: ['Düzenlendi', 'Düzenleniyor'],
+    write_file: ['Oluşturuldu', 'Yazılıyor'],
+    delete_file: ['Silindi', 'Siliniyor'],
+    list_dir: ['Listelendi', 'Listeleniyor'],
+    find_files: ['Bulundu', 'Aranıyor'],
+    search_files: ['Arandı', 'Aranıyor'],
+    run_command: ['Çalıştırıldı', 'Çalıştırılıyor'],
+    web_search: ['Web\'de arandı', 'Web\'de aranıyor'],
+    web_fetch: ['İndirildi', 'İndiriliyor'],
+  }
+
+  function toolSvgPathFor(name) {
+    if (name === 'run_command') return 'M4 17l6-5-6-5M12 19h8'
+    if (name === 'search_files' || name === 'find_files' || name === 'web_search') return 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4'
+    if (name === 'list_dir') return 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z'
+    if (name === 'web_fetch') return 'M12 3a9 9 0 100 18 9 9 0 000-18zM3.6 9h16.8M3.6 15h16.8M12 3c2.5 2.7 2.5 15.3 0 18M12 3c-2.5 2.7-2.5 15.3 0 18'
+    if (name === 'edit_file' || name === 'write_file') return 'M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z'
+    return 'M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8zM14 2v6h6'
+  }
+
+  function makeToolIconSvg(name, status) {
+    const ns = 'http://www.w3.org/2000/svg'
+    const wrap = document.createElement('span')
+    wrap.className = 'agy-supplier-tool-icon'
+    wrap.setAttribute('data-status', status || 'running')
+    const svg = typeof document.createElementNS === 'function'
+      ? document.createElementNS(ns, 'svg')
+      : document.createElement('svg')
+    svg.setAttribute('width', '13')
+    svg.setAttribute('height', '13')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke', 'currentColor')
+    svg.setAttribute('stroke-width', '1.8')
+    svg.setAttribute('stroke-linecap', 'round')
+    svg.setAttribute('stroke-linejoin', 'round')
+    const pathEl = typeof document.createElementNS === 'function'
+      ? document.createElementNS(ns, 'path')
+      : document.createElement('path')
+    pathEl.setAttribute('d', toolSvgPathFor(name))
+    svg.appendChild(pathEl)
+    wrap.appendChild(svg)
+    return wrap
+  }
+
+  function buildToolRowElement(item) {
+    const row = document.createElement('div')
+    row.className = 'agy-supplier-tool-item'
+    const name = String(item?.name || 'tool')
+    const status = String(item?.status || 'running')
+    const isRunning = status === 'running'
+    const verbs = TOOL_VERB_MAP[name]
+    const verbText = verbs ? (isRunning ? verbs[1] : verbs[0]) : name
+
+    row.appendChild(makeToolIconSvg(name, status))
+
+    const verbEl = document.createElement('span')
+    verbEl.className = 'agy-supplier-tool-verb'
+    verbEl.textContent = verbText
+    row.appendChild(verbEl)
+
+    const rawArg = item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || ''
+    if (rawArg) {
+      const targetEl = document.createElement('span')
+      targetEl.className = 'agy-supplier-tool-target'
+      const cleanArg = String(rawArg).trim()
+      targetEl.textContent = (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file')
+        ? cleanArg.split(/[\\/]/).pop() || cleanArg
+        : cleanArg.slice(0, 64)
+      targetEl.title = cleanArg
+      row.appendChild(targetEl)
+    }
+
+    const lineMatch = String(item?.summary || '').match(/\b(L\d+(?:-\d+)?)\b/)
+    if (name === 'read_file' && lineMatch) {
+      const metaEl = document.createElement('span')
+      metaEl.className = 'agy-supplier-tool-meta'
+      metaEl.textContent = `#${lineMatch[1]}`
+      row.appendChild(metaEl)
+    } else if (name === 'edit_file' && item?.meta && (typeof item.meta.addedLines === 'number' || typeof item.meta.removedLines === 'number')) {
+      const diffEl = document.createElement('span')
+      diffEl.className = 'agy-supplier-tool-diff'
+      const addSpan = document.createElement('span')
+      addSpan.className = 'add'
+      addSpan.textContent = `+${item.meta.addedLines || 0}`
+      const delSpan = document.createElement('span')
+      delSpan.className = 'del'
+      delSpan.textContent = `-${item.meta.removedLines || 0}`
+      diffEl.append(addSpan, delSpan)
+      row.appendChild(diffEl)
+    } else if (name === 'run_command' && item?.summary) {
+      const exitEl = document.createElement('span')
+      exitEl.className = 'agy-supplier-tool-exit'
+      exitEl.setAttribute('data-ok', status === 'error' ? 'false' : 'true')
+      exitEl.textContent = String(item.summary)
+      row.appendChild(exitEl)
+    } else if (item?.summary) {
+      const sumEl = document.createElement('span')
+      sumEl.className = 'agy-supplier-tool-meta'
+      sumEl.textContent = String(item.summary)
+      row.appendChild(sumEl)
+    }
+    return row
   }
 
   function renderTurn(turn, { live = false, convId = conversationId() } = {}) {
@@ -1365,18 +1547,7 @@
         : `Araç Çağrısı · ${turn.tools.length} kez (${names})`
       const tList = document.createElement('div')
       tList.className = 'agy-supplier-tools-list'
-      for (const item of turn.tools) {
-        const row = document.createElement('div')
-        row.className = 'agy-supplier-tool-item'
-        const dot = document.createElement('span')
-        dot.className = 'agy-supplier-tool-dot'
-        dot.setAttribute('data-status', item.status || 'running')
-        const txt = document.createElement('span')
-        const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-        txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${item.summary}` : ''}`
-        row.append(dot, txt)
-        tList.appendChild(row)
-      }
+      for (const item of turn.tools) tList.appendChild(buildToolRowElement(item))
       toolsEl.append(tSum, tList)
     }
     const body = document.createElement('div')
@@ -1730,6 +1901,7 @@
     const current = conversationId()
     if (current === state.lastConversationId) return false
     state.lastConversationId = current
+    state.scrollLockedByUser = false
     state.pendingReasoning = loadStickyReasoning() || null
     clearLandingStatus()
     state.selected = loadSelection(current)
@@ -1787,7 +1959,7 @@
         changed = true
       }
     }
-    if (changed) scrollConversationToBottom()
+    if (changed && isNearBottom()) scrollConversationToBottom()
     applyTrigger()
   }
 
@@ -2278,11 +2450,22 @@
     const nativeSnapshot = await nativeDialogMessages()
     const key = historyKeyFor(targetConvId)
     const history = readHistory(key)
-    if (!landing && nativeSnapshot.length === 0 && history.length === 0 && !isLandingRoute(targetConvId)) {
-      const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-      const svc = nativeService(composer)
-      if (title && typeof svc?.updateConversationAnnotations === 'function') {
-        try { void svc.updateConversationAnnotations([targetConvId], { title }, true) } catch {}
+    const detectedCwd = detectWorkspaceUri(targetConvId)
+    const resolvedProjectId = resolveProjectIdForConversation(targetConvId, detectedCwd)
+    const svc = nativeService(composer)
+    if (!landing && !isLandingRoute(targetConvId) && typeof svc?.updateConversationAnnotations === 'function') {
+      const isFirstTurn = nativeSnapshot.length === 0 && history.length === 0
+      const store = findReduxStore()
+      const sum = store?.getState?.()?.trajectorySummaries?.summaries?.[targetConvId]
+      const missingMetaProject = Boolean(resolvedProjectId && !sum?.trajectoryMetadata?.projectId)
+      const title = isFirstTurn ? String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60) : ''
+      if (title || missingMetaProject) {
+        try {
+          void svc.updateConversationAnnotations([targetConvId], {
+            ...(title ? { title } : {}),
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          }, true)
+        } catch {}
       }
     }
     const id = uid()
@@ -2303,6 +2486,7 @@
     history.push(turn)
     writeHistory(history, key)
 
+    state.scrollLockedByUser = false
     state.pending.add(id)
     state.requestConversations.set(id, targetConvId)
     state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, startedAt: now, thinkStartAt: 0, lastWrite: now })
@@ -2320,7 +2504,6 @@
       updateTurn(id, { pending: false, answer: '', error: 'Sağlayıcı köprüsü bağlı değil; sidecar enjeksiyonunun tamamlanması için Antigravity\'yi yeniden başlatın.' }, targetConvId)
       return
     }
-    const detectedCwd = detectWorkspaceUri(targetConvId)
     const mentionNote = activeMentions.length
       ? `\n\n[Eklenen @ Referansları]\n${activeMentions.map(m => `- ${m.label || '@ref'}: ${m.path}`).join('\n')}`
       : ''
@@ -2378,6 +2561,7 @@
     if (!model?.ref) return
 
     const now = Date.now()
+    state.scrollLockedByUser = false
     turn.pending = true
     turn.error = null
     turn.stopped = false
@@ -2622,18 +2806,7 @@
             ? `${running.name} çağrılıyor… (${list.length})`
             : `Araç Çağrısı · ${list.length} kez (${names})`
           const tList = toolsEl.querySelector('.agy-supplier-tools-list')
-          tList.replaceChildren(...list.map(item => {
-            const row = document.createElement('div')
-            row.className = 'agy-supplier-tool-item'
-            const dot = document.createElement('span')
-            dot.className = 'agy-supplier-tool-dot'
-            dot.setAttribute('data-status', item.status || 'running')
-            const txt = document.createElement('span')
-            const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-            txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${item.summary}` : ''}`
-            row.append(dot, txt)
-            return row
-          }))
+          tList.replaceChildren(...list.map(buildToolRowElement))
           if (body && !live.turn.answer && running) {
             body.textContent = `${running.name} çalıştırılıyor…`
             const caret = document.createElement('span')
@@ -2782,6 +2955,8 @@
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('input', onInput, true)
+      document.removeEventListener('scroll', onScroll, SCROLL_OPT)
+      document.removeEventListener('wheel', onWheel, SCROLL_OPT)
       window.removeEventListener?.('keydown', onKeyDown, true)
       window.removeEventListener('click', onClick, true)
       if (activeSendGuard) {
@@ -3126,6 +3301,27 @@
     if (findComposer(event.target)?.contains?.(event.target)) syncComposerGenerating()
   }
 
+  function onScroll(event) {
+    if (state.autoScrolling) return
+    const target = event.target
+    if (!target || typeof target.scrollHeight !== 'number' || typeof target.clientHeight !== 'number') return
+    if (target.closest?.('.agy-supplier-tools-list, .agy-supplier-thinking')) return
+    const view = document.querySelector('[data-testid="conversation-view"]')
+    if (view && !view.contains(target)) return
+    if (target.scrollHeight > target.clientHeight + 4) {
+      state.scrollLockedByUser = (target.scrollHeight - target.scrollTop - target.clientHeight) > 80
+    }
+  }
+
+  function onWheel(event) {
+    if (!(event?.deltaY < 0)) return
+    if (event.target?.closest?.('.agy-supplier-tools-list, .agy-supplier-thinking')) return
+    const view = document.querySelector('[data-testid="conversation-view"]')
+    if (view?.contains(event.target)) {
+      state.scrollLockedByUser = true
+    }
+  }
+
   function onPopState() {
     syncConversationChange()
   }
@@ -3142,9 +3338,12 @@
     syncComposerGenerating()
   }
 
+  const SCROLL_OPT = { capture: true, passive: true }
   window.addEventListener?.('keydown', onKeyDown, true)
   document.addEventListener('keydown', onKeyDown, true)
   document.addEventListener('input', onInput, true)
+  document.addEventListener('scroll', onScroll, SCROLL_OPT)
+  document.addEventListener('wheel', onWheel, SCROLL_OPT)
   window.addEventListener('click', onClick, true)
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false

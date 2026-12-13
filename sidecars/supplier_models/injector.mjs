@@ -684,7 +684,7 @@ export function createSupplierInjector({
         const maxToolTurns = clampInt(
           payload.maxToolTurns ?? process.env.AGY_SUPPLIER_MAX_TOOL_TURNS ?? mixCfg.chatMaxToolTurns,
           1,
-          150,
+          200,
           DEFAULT_CHAT_TOOL_TURNS,
         )
         const streamIdleMs = Math.min(240_000, chatTimeoutMs)
@@ -826,7 +826,14 @@ export function createSupplierInjector({
             const evId = `${toolTurnOffset + turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
-            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
+            await emitToolEvent({
+              id: evId,
+              name: tc.name,
+              args: tc.arguments,
+              status: result.ok ? 'ok' : 'error',
+              summary: result.summary,
+              ...(result.meta ? { meta: result.meta } : {}),
+            })
             activeToolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
           if (controller.signal.aborted) {

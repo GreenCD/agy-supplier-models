@@ -26,7 +26,7 @@ export function normalizeMixConfig(raw) {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
-    chatMaxToolTurns: clampInt(raw?.chatMaxToolTurns, 1, 150, DEFAULT_CHAT_TOOL_TURNS),
+    chatMaxToolTurns: clampInt(raw?.chatMaxToolTurns, 1, 200, DEFAULT_CHAT_TOOL_TURNS),
     chatTimeoutSec: clampInt(raw?.chatTimeoutSec, 60, 3600, DEFAULT_CHAT_TIMEOUT_SEC),
     useAgentsMd: Boolean(raw?.useAgentsMd),
     allowOutsideWorkspace: Boolean(raw?.allowOutsideWorkspace),

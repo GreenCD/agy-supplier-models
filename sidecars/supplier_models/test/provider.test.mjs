@@ -136,7 +136,7 @@ describe('provider.mjs request building and message normalization', () => {
 
     const anth = buildRequestBody({ protocol: 'anthropic', model: 'claude-4' }, [{ role: 'user', content: 'hi' }], 'sys', 'xhigh')
     assert.deepEqual(anth.thinking, { type: 'enabled', budget_tokens: 24576 })
-    assert.equal(anth.max_tokens, 28672)
+    assert.equal(anth.max_tokens, 32768)
     assert.equal(anth.temperature, 1)
 
     const gem = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'medium')

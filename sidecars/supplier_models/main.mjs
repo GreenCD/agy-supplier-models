@@ -263,12 +263,14 @@ async function tick() {
         [60, '60 Adım'],
         [100, '100 Adım'],
         [150, '150 Adım'],
+        [200, '200 Adım'],
       ], mix.chatMaxToolTurns || 30),
       makeSegmentRow('chatTimeoutSec', 'Yanıt Zaman Aşımı', 'Toplam çalışma süresi üst limiti', [
         [600, '10 dk'],
         [1200, '20 dk'],
         [1800, '30 dk'],
         [2700, '45 dk'],
+        [3600, '60 dk'],
       ], mix.chatTimeoutSec || 600),
     )
     const sysEl = document.getElementById('sysPrompt')

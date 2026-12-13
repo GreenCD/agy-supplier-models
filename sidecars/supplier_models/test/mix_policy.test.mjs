@@ -59,7 +59,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(saved.blindReviewMix, true)
     assert.equal(saved.swarmMix, false)
     assert.equal(saved.chatMaxToolTurns, 99)
-    assert.equal(saveMixConfig({ chatMaxToolTurns: 999 }, store).chatMaxToolTurns, 150)
+    assert.equal(saveMixConfig({ chatMaxToolTurns: 999 }, store).chatMaxToolTurns, 200)
     saveMixConfig({ chatMaxToolTurns: 99 }, store)
     assert.equal(saved.chatTimeoutSec, 1200)
     assert.equal(saved.useAgentsMd, true)

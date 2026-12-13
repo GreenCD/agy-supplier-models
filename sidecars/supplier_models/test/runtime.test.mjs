@@ -1114,4 +1114,99 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.match(bodyText, /Kaldığı yerden devam edildi/)
     env.cleanup()
   })
+
+  it('does not hijack scroll to bottom while user scrolls up during streaming and formats clean tool timeline badges', async () => {
+    const env = createHarness()
+    env.view.replaceChildren()
+    const viewport = env.view.appendChild(env.doc.createElement('div'))
+    viewport.setAttribute('data-testid', 'autoscroll-viewport')
+    viewport.scrollHeight = 1400
+    viewport.clientHeight = 400
+    viewport.scrollTop = 1000
+    const thread = viewport.appendChild(env.doc.createElement('div'))
+    thread.className = 'relative flex flex-col gap-y-3'
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('büyük görev')
+    const reqId = env.bridgeCalls[0].requestId
+
+    // User scrolls UP inside viewport -> view itself does not overflow, viewport does!
+    viewport.scrollTop = 150
+    const wheelFn = env.listeners.doc.find(l => l.type === 'wheel')?.fn
+    wheelFn?.({ deltaY: -120, target: viewport })
+    const scrollFn = env.listeners.doc.find(l => l.type === 'scroll')?.fn
+    scrollFn?.({ target: viewport })
+
+    env.sandbox.__agySupplierHost.reasoning(reqId, 'uzun analiz', 'convA')
+    env.sandbox.__agySupplierHost.toolEvent(reqId, {
+      id: '1_e1',
+      name: 'edit_file',
+      args: { path: 'src/app.js' },
+      status: 'ok',
+      summary: 'düzenlendi: src/app.js (+4 -2)',
+      meta: { addedLines: 4, removedLines: 2 },
+    }, 'convA')
+    env.sandbox.__agySupplierHost.delta(reqId, 'ilk satır', 'convA')
+
+    // Scroll must stay right where user left it (150), NOT forced down to 1400!
+    assert.equal(viewport.scrollTop, 150)
+
+    const toolRow = env.doc.querySelector('.agy-supplier-tool-item')
+    assert.match(toolRow.textContent, /Düzenlendi/)
+    assert.match(toolRow.textContent, /app\.js/)
+    assert.match(toolRow.textContent, /\+4-2|\+4/)
+    env.cleanup()
+  })
+
+  it('passes projectId in updateConversationAnnotations and dispatches Redux project binding when workspace matches a project', async () => {
+    const dispatched = []
+    const annCalls = []
+    const env = createHarness({ initialPath: '/' })
+    env.doc.querySelector('[data-testid="conversation-view"]')?.remove()
+
+    const origFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...origFiber.memoizedProps.value,
+          store: {
+            getState: () => ({
+              sidebarProjects: {
+                projects: [{ id: 'proj_rt', name: 'Routertest', folderUris: ['file:///c%3A/Routertest'] }],
+              },
+              newConvoResourceSelector: {
+                isMagicWorkspaceSelected: false,
+                lastLocalSelection: { kind: 'project', id: 'proj_rt' },
+              },
+              trajectorySummaries: { summaries: {} },
+            }),
+            dispatch: act => { dispatched.push(act) },
+          },
+          startCascade: async args => {
+            assert.deepEqual(args.workspaceUris, ['file:///c:/Routertest'])
+          },
+          updateConversationAnnotations: async (ids, patch, merge) => {
+            annCalls.push({ ids, patch, merge })
+          },
+          navigate: async opts => {
+            env.location.pathname = opts.to
+            const newView = env.doc.createElement('div')
+            newView.setAttribute('data-testid', 'conversation-view')
+            env.doc.body.appendChild(newView)
+          },
+          buildRouteTree: () => {},
+        },
+      },
+      return: null,
+    }
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('projeye bağlı yeni sohbet başlat')
+    await new Promise(resolve => setTimeout(resolve, 350))
+
+    assert.ok(dispatched.some(a => a.type === 'newConvoWorkspace/setProjectIdForConvo' && a.payload?.projectId === 'proj_rt'))
+    assert.ok(annCalls.some(c => c.patch?.projectId === 'proj_rt' && c.merge === true))
+    env.cleanup()
+  })
 })

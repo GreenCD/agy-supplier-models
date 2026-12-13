@@ -537,7 +537,12 @@ export function createToolExecutor({
         const lineCount = content ? content.split(/\r?\n/).length : 0
         const verb = append ? 'Appended to' : 'Wrote'
         const summaryVerb = append ? 'eklendi' : 'yazıldı'
-        return { ok: true, output: `${verb} ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes, ${lineCount} lines).`, summary: `${summaryVerb}: ${relPath}` }
+        return {
+          ok: true,
+          output: `${verb} ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes, ${lineCount} lines).`,
+          summary: `${summaryVerb}: ${relPath}`,
+          meta: { lines: lineCount, append },
+        }
       }
 
       if (name === 'edit_file') {
@@ -555,7 +560,8 @@ export function createToolExecutor({
           : [{ target: String(args.target ?? ''), replacement: String(args.replacement ?? ''), replaceAll: Boolean(args.replaceAll) }]
         if (ops.some(op => !op.target)) return { ok: false, output: 'Error: target boş olamaz', summary: 'Boş hedef' }
         captureSnapshot(absPath, relPath)
-        let updated = readFileSync(absPath, 'utf8')
+        const beforeEdit = readFileSync(absPath, 'utf8')
+        let updated = beforeEdit
         let totalReplacements = 0
         for (let idx = 0; idx < ops.length; idx++) {
           const op = ops[idx]
@@ -573,7 +579,13 @@ export function createToolExecutor({
         }
         writeFileSync(absPath, updated, 'utf8')
         filesModified.add(relPath)
-        return { ok: true, output: `Edited ${relPath} (${ops.length} edit(s), ${totalReplacements} replacement(s)).`, summary: `düzenlendi: ${relPath} (${totalReplacements})` }
+        const diffStats = buildCompactDiff(beforeEdit, updated)
+        return {
+          ok: true,
+          output: `Edited ${relPath} (${ops.length} edit(s), ${totalReplacements} replacement(s)).`,
+          summary: `düzenlendi: ${relPath} (+${diffStats.addedLines} -${diffStats.removedLines})`,
+          meta: { addedLines: diffStats.addedLines, removedLines: diffStats.removedLines },
+        }
       }
 
       if (name === 'delete_file') {
