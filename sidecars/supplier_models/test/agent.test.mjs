@@ -474,6 +474,10 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     })
     assert.equal(goodMulti.ok, true)
     assert.equal(fs.readFileSync(path.join(tmp, 'multi.txt'), 'utf8'), 'ALPHA\nbeta\nGAMMA\ndelta\nepsilon\n')
+    assert.ok(Array.isArray(goodMulti.meta?.hunks) && goodMulti.meta.hunks.length >= 4)
+    assert.ok(goodMulti.meta.hunks.some(h => h.type === 'del' && h.text === 'alpha' && h.oldLine === 1))
+    assert.ok(goodMulti.meta.hunks.some(h => h.type === 'add' && h.text === 'GAMMA' && h.newLine === 3))
+    assert.equal(goodMulti.meta.absPath, path.join(tmp, 'multi.txt'))
 
     // 5. run_command closes stdin immediately so EOF arrives cleanly
     const eofRes = await exec.execute('run_command', {
@@ -483,20 +487,29 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     assert.equal(eofRes.ok, true)
     assert.match(eofRes.output, /STDIN_EOF/)
 
-    // 6. read_files batch reader reads multiple files + skips missing cleanly
+    // 6. read_files batch reader reads multiple files + returns per-file line ranges + skips missing cleanly
     fs.writeFileSync(path.join(tmp, 'f1.txt'), 'ONE_CONTENT\n', 'utf8')
-    fs.writeFileSync(path.join(tmp, 'f2.txt'), 'TWO_CONTENT\n', 'utf8')
+    fs.writeFileSync(path.join(tmp, 'f2.txt'), 'TWO_CONTENT\nSECOND_LINE\n', 'utf8')
     const batchRead = await exec.execute('read_files', {
-      files: [{ path: 'f1.txt' }, { path: 'f2.txt' }, { path: 'missing.txt' }],
+      files: [{ path: 'f1.txt' }, { path: 'f2.txt', startLine: 2, endLine: 2 }, { path: 'missing.txt' }],
     })
     assert.equal(batchRead.ok, true)
     assert.equal(batchRead.summary, '2/3 dosya')
     assert.match(batchRead.output, /ONE_CONTENT/)
-    assert.match(batchRead.output, /TWO_CONTENT/)
+    assert.match(batchRead.output, /SECOND_LINE/)
     assert.match(batchRead.output, /File not found/)
+    assert.deepEqual(
+      batchRead.meta?.files?.map(f => ({ name: f.name, range: f.range, ok: f.ok })),
+      [
+        { name: 'f1.txt', range: 'L1-2', ok: true },
+        { name: 'f2.txt', range: 'L2-2', ok: true },
+        { name: 'missing.txt', range: 'Dosya yok', ok: false },
+      ],
+    )
 
     // 7. verifyModifiedSyntax detects JS/JSON errors and getSnapshots captures original state
-    await exec.execute('write_file', { path: 'broken.js', content: 'function bad( {' })
+    const badJsWrite = await exec.execute('write_file', { path: 'broken.js', content: 'function bad( {' })
+    assert.ok(Array.isArray(badJsWrite.meta?.hunks) && badJsWrite.meta.hunks.some(h => h.type === 'add'))
     await exec.execute('write_file', { path: 'bad.json', content: '{invalid' })
     const synBad = await exec.verifyModifiedSyntax()
     assert.equal(synBad.checked.length, 2)

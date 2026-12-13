@@ -44,6 +44,8 @@
     creating: false,
     scrollLockedByUser: false,
     autoScrolling: false,
+    diffPayloads: new Map(),
+    activeDiffId: '',
   }
 
   const conversationId = () => {
@@ -697,53 +699,102 @@
       .agy-supplier-tools summary::-webkit-details-marker{display:none}
       .agy-supplier-tools summary::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
       .agy-supplier-tools[open] summary::before{transform:rotate(90deg)}
-      .agy-supplier-tools-list{max-height:280px;overflow-y:auto;padding:6px 10px 8px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:17px;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tools-list{max-height:280px;overflow-y:auto;padding:6px 10px 8px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:17px;color:var(--muted-foreground,#475569)}
       .agy-supplier-tool-item{display:flex;align-items:center;gap:7px;padding:1.5px 0;min-width:0}
-      .agy-supplier-tool-icon{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,#71717a)}
-      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon{color:#2563eb}
-      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon{color:#16a34a}
-      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon{color:#d97706}
-      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon{color:#dc2626}
-      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon{color:#7c3aed}
-      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon{color:#0d9488}
-      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon{color:#16a34a}
-      .agy-supplier-tool-icon[data-status="running"]{color:#d97706!important}
-      .agy-supplier-tool-icon[data-status="error"]{color:#dc2626!important}
-      .agy-supplier-tool-verb{flex:none;font-size:10.5px;font-weight:500;padding:0 5px;border-radius:4px;background:var(--secondary,rgba(128,128,128,.1));color:var(--muted-foreground,#71717a)}
-      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#1d4ed8;background:rgba(37,99,235,.1)}
-      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb{color:#15803d;background:rgba(22,163,74,.1)}
-      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#b45309;background:rgba(217,119,6,.1)}
-      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#b91c1c;background:rgba(220,38,38,.1)}
-      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#6d28d9;background:rgba(124,58,237,.1)}
-      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#0f766e;background:rgba(13,148,136,.1)}
-      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#15803d;background:rgba(22,163,74,.1)}
-      @media (prefers-color-scheme: dark){
-        .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#60a5fa}
-        .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb,.agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#4ade80}
-        .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#fbbf24}
-        .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#f87171}
-        .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#a78bfa}
-        .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#2dd4bf}
-      }
-      .agy-supplier-tool-target{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:500;color:var(--foreground,inherit)}
-      .agy-supplier-tool-target[data-ext="py"]{color:#2563eb}
-      .agy-supplier-tool-target[data-ext="js"],.agy-supplier-tool-target[data-ext="mjs"],.agy-supplier-tool-target[data-ext="ts"]{color:#b45309}
-      .agy-supplier-tool-target[data-ext="cpp"],.agy-supplier-tool-target[data-ext="c"],.agy-supplier-tool-target[data-ext="h"]{color:#6d28d9}
-      @media (prefers-color-scheme: dark){
-        .agy-supplier-tool-target[data-ext="py"]{color:#93c5fd}
-        .agy-supplier-tool-target[data-ext="js"],.agy-supplier-tool-target[data-ext="mjs"],.agy-supplier-tool-target[data-ext="ts"]{color:#fcd34d}
-        .agy-supplier-tool-target[data-ext="cpp"],.agy-supplier-tool-target[data-ext="c"],.agy-supplier-tool-target[data-ext="h"]{color:#c4b5fd}
-      }
-      .agy-supplier-tool-meta{flex:none;font-size:10.5px;color:var(--muted-foreground,#71717a);opacity:.9;white-space:nowrap}
-      .agy-supplier-tool-diff{flex:none;display:inline-flex;gap:4px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:600}
-      .agy-supplier-tool-diff .add{color:#16a34a}
-      .agy-supplier-tool-diff .del{color:#dc2626}
-      .agy-supplier-tool-exit{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:10px;padding:0 5px;border-radius:4px;background:rgba(22,163,74,.12);color:#15803d;font-weight:500}
-      .agy-supplier-tool-exit[data-ok="false"]{color:#dc2626;background:rgba(220,38,38,.12)}
-      @media (prefers-color-scheme: dark){.agy-supplier-tool-exit{color:#4ade80}.agy-supplier-tool-exit[data-ok="false"]{color:#f87171}}
+      .agy-supplier-tool-item[data-batch="1"]{align-items:flex-start}
+      .agy-supplier-tool-item[data-batch="1"] .agy-supplier-tool-icon,.agy-supplier-tool-item[data-batch="1"] .agy-supplier-tool-verb{margin-top:1px}
+      .agy-supplier-tool-icon{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,#475569)}
+      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon{color:#1d4ed8}
+      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon{color:#047857}
+      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon{color:#b45309}
+      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon{color:#b91c1c}
+      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon{color:#5b21b6}
+      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon{color:#0f766e}
+      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon{color:#047857}
+      .agy-supplier-tool-icon[data-status="running"]{color:#b45309!important}
+      .agy-supplier-tool-icon[data-status="error"]{color:#b91c1c!important}
+      .agy-supplier-tool-verb{flex:none;font-size:10.5px;font-weight:600;padding:0 5px;border-radius:4px;background:var(--secondary,rgba(15,23,42,.08));color:#334155}
+      .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#1e40af;background:rgba(37,99,235,.13)}
+      .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb{color:#065f46;background:rgba(5,150,105,.15)}
+      .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#92400e;background:rgba(217,119,6,.16)}
+      .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#991b1b;background:rgba(220,38,38,.15)}
+      .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#5b21b6;background:rgba(124,58,237,.14)}
+      .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#115e59;background:rgba(13,148,136,.15)}
+      .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#065f46;background:rgba(5,150,105,.15)}
+      .agy-supplier-tool-item[data-status="error"] .agy-supplier-tool-verb{color:#991b1b!important;background:rgba(220,38,38,.15)!important}
+      .agy-supplier-tool-target{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:500;color:#1e293b}
+      .agy-supplier-tool-target[data-ext="py"]{color:#1e40af}
+      .agy-supplier-tool-target[data-ext="js"],.agy-supplier-tool-target[data-ext="mjs"],.agy-supplier-tool-target[data-ext="ts"],.agy-supplier-tool-target[data-ext="tsx"],.agy-supplier-tool-target[data-ext="jsx"]{color:#92400e}
+      .agy-supplier-tool-target[data-ext="cpp"],.agy-supplier-tool-target[data-ext="c"],.agy-supplier-tool-target[data-ext="h"],.agy-supplier-tool-target[data-ext="cs"],.agy-supplier-tool-target[data-ext="ps1"]{color:#5b21b6}
+      .agy-supplier-batch-files{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;flex:1 1 auto}
+      .agy-supplier-batch-file{display:inline-flex;align-items:center;gap:3px;min-width:0;max-width:100%}
+      .agy-supplier-tool-meta{flex:none;font-size:10.5px;color:#475569;opacity:.92;white-space:nowrap}
+      .agy-supplier-tool-diff{flex:none;display:inline-flex;align-items:center;gap:4px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:600;background:transparent;border:1px solid transparent;border-radius:4px;padding:0 4px;margin:0;line-height:16px}
+      button.agy-supplier-tool-diff{cursor:pointer;border-color:rgba(15,23,42,.12);background:rgba(15,23,42,.04)}
+      button.agy-supplier-tool-diff:hover{background:rgba(15,23,42,.09);border-color:rgba(15,23,42,.22)}
+      .agy-supplier-tool-diff .add{color:#047857}
+      .agy-supplier-tool-diff .del{color:#b91c1c}
+      .agy-supplier-tool-exit{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:10px;padding:0 5px;border-radius:4px;background:rgba(5,150,105,.15);color:#065f46;font-weight:600}
+      .agy-supplier-tool-exit[data-ok="false"]{color:#991b1b;background:rgba(220,38,38,.15)}
+      :root[data-agy-theme="dark"] .agy-supplier-tools-list{color:#94a3b8}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-icon{color:#94a3b8}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-verb{color:#60a5fa;background:rgba(96,165,250,.14)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="read"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-verb,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-verb{color:#4ade80;background:rgba(74,222,128,.14)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="write"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="verify"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-verb{color:#fbbf24;background:rgba(251,191,36,.14)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="edit"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-verb{color:#f87171;background:rgba(248,113,113,.15)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="delete"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-verb{color:#a78bfa;background:rgba(167,139,250,.14)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="cmd"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon,:root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-verb{color:#2dd4bf;background:rgba(45,212,191,.14)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-kind="web"] .agy-supplier-tool-icon{background:transparent}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-item[data-status="error"] .agy-supplier-tool-verb{color:#fca5a5!important;background:rgba(248,113,113,.16)!important}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-target{color:#e2e8f0}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="py"]{color:#93c5fd}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="js"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="mjs"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="ts"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="tsx"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="jsx"]{color:#fcd34d}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="cpp"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="c"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="h"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="cs"],:root[data-agy-theme="dark"] .agy-supplier-tool-target[data-ext="ps1"]{color:#c4b5fd}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-meta{color:#94a3b8}
+      :root[data-agy-theme="dark"] button.agy-supplier-tool-diff{border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.05)}
+      :root[data-agy-theme="dark"] button.agy-supplier-tool-diff:hover{background:rgba(255,255,255,.11);border-color:rgba(255,255,255,.22)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-diff .add{color:#4ade80}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-diff .del{color:#f87171}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-exit{color:#4ade80;background:rgba(74,222,128,.15)}
+      :root[data-agy-theme="dark"] .agy-supplier-tool-exit[data-ok="false"]{color:#fca5a5;background:rgba(248,113,113,.16)}
+      .agy-supplier-diff-drawer{position:fixed;top:44px;right:12px;bottom:84px;width:min(560px,48vw);z-index:2147483000;display:flex;flex-direction:column;border-radius:10px;border:1px solid var(--border,rgba(15,23,42,.14));background:var(--background,#ffffff);color:var(--foreground,#0f172a);box-shadow:0 18px 48px rgba(0,0,0,.18);overflow:hidden;font-family:system-ui,-apple-system,sans-serif}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-drawer{background:#18181b;color:#f4f4f5;border-color:rgba(255,255,255,.14);box-shadow:0 18px 48px rgba(0,0,0,.5)}
+      .agy-supplier-diff-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid var(--border,rgba(128,128,128,.16));background:var(--secondary,rgba(15,23,42,.04))}
+      .agy-supplier-diff-titlewrap{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+      .agy-supplier-diff-title{font-family:ui-monospace,Consolas,monospace;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .agy-supplier-diff-counts{flex:none;display:inline-flex;gap:5px;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:600}
+      .agy-supplier-diff-counts .add{color:#047857}
+      .agy-supplier-diff-counts .del{color:#b91c1c}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-counts .add{color:#4ade80}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-counts .del{color:#f87171}
+      .agy-supplier-diff-actions{display:flex;align-items:center;gap:6px;flex:none}
+      .agy-supplier-diff-btn{border:1px solid var(--border,rgba(128,128,128,.22));background:transparent;color:inherit;border-radius:6px;padding:3px 9px;font-size:11px;font-weight:500;cursor:pointer;line-height:18px}
+      .agy-supplier-diff-btn:hover{background:rgba(128,128,128,.12)}
+      .agy-supplier-diff-subpath{padding:5px 12px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;color:#475569;border-bottom:1px solid var(--border,rgba(128,128,128,.1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-subpath{color:#94a3b8}
+      .agy-supplier-diff-body{flex:1;overflow:auto;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:18px;padding:6px 0}
+      .agy-supplier-diff-line{display:grid;grid-template-columns:40px 40px 16px minmax(0,1fr);align-items:start;padding:0 10px 0 4px;white-space:pre-wrap;word-break:break-word}
+      .agy-supplier-diff-line[data-type="add"]{background:rgba(16,185,129,.16);color:#064e3b}
+      .agy-supplier-diff-line[data-type="del"]{background:rgba(239,68,68,.15);color:#7f1d1d}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-line[data-type="add"]{background:rgba(16,185,129,.18);color:#d1fae5}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-line[data-type="del"]{background:rgba(239,68,68,.2);color:#fee2e2}
+      .agy-supplier-diff-ln{text-align:right;padding-right:6px;font-size:10.5px;opacity:.55;user-select:none}
+      .agy-supplier-diff-sig{text-align:center;font-weight:700;user-select:none}
+      .agy-supplier-diff-line[data-type="add"] .agy-supplier-diff-sig{color:#059669}
+      .agy-supplier-diff-line[data-type="del"] .agy-supplier-diff-sig{color:#dc2626}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-line[data-type="add"] .agy-supplier-diff-sig{color:#4ade80}
+      :root[data-agy-theme="dark"] .agy-supplier-diff-line[data-type="del"] .agy-supplier-diff-sig{color:#f87171}
+      .agy-supplier-diff-gap{padding:4px 12px;font-size:10.5px;opacity:.55;background:rgba(128,128,128,.06);border-top:1px dashed rgba(128,128,128,.16);border-bottom:1px dashed rgba(128,128,128,.16)}
+      .agy-supplier-diff-empty{padding:18px 14px;font-size:12px;line-height:1.5;opacity:.78;font-family:system-ui,-apple-system,sans-serif}
       .agy-supplier-action.agy-supplier-revert{color:#b45309;border:1px solid color-mix(in srgb,#d97706 32%,transparent);background:color-mix(in srgb,#d97706 8%,transparent);padding:1px 8px}
       .agy-supplier-action.agy-supplier-revert:hover{background:color-mix(in srgb,#d97706 16%,transparent)}
-      .agy-supplier-revert-note{font-size:10.5px;color:var(--muted-foreground,#71717a);padding:0 4px}
+      .agy-supplier-revert-note{font-size:10.5px;color:#475569;padding:0 4px}
+      :root[data-agy-theme="dark"] .agy-supplier-revert-note{color:#94a3b8}
       [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
@@ -1441,6 +1492,172 @@
     return wrap
   }
 
+  // Resolve real rendered Antigravity UI theme rather than OS prefers-color-scheme,
+  // because Windows dark mode otherwise triggers washed-out dark text on light IDE surfaces.
+  function syncUiTheme() {
+    const root = document.documentElement
+    if (!root) return 'light'
+    let theme = ''
+    try {
+      const targetEl = document.body || root
+      const bg = typeof getComputedStyle === 'function' ? String(getComputedStyle(targetEl)?.backgroundColor || '') : ''
+      const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i)
+      if (m && (m[4] === undefined || Number(m[4]) > 0.05)) {
+        const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255
+        theme = lum < 0.45 ? 'dark' : 'light'
+      }
+    } catch {}
+    if (!theme) {
+      const attrTheme = String(root.getAttribute?.('data-theme') || document.body?.getAttribute?.('data-theme') || '').toLowerCase()
+      const cls = `${root.className || ''} ${document.body?.className || ''}`
+      theme = (attrTheme === 'dark' || /\bdark\b/i.test(cls)) ? 'dark' : 'light'
+    }
+    if (root.getAttribute?.('data-agy-theme') !== theme) {
+      root.setAttribute?.('data-agy-theme', theme)
+    }
+    return theme
+  }
+
+  function toNativeFileTabId(absPath) {
+    const norm = String(absPath || '').trim().replace(/\\/g, '/')
+    if (!norm) return ''
+    const uri = /^[a-zA-Z]:\//.test(norm)
+      ? `file:///${norm.replace(/^([a-zA-Z]):/, (_, d) => `${d.toLowerCase()}%3A`)}`
+      : `file:///${norm.replace(/^\/+/, '')}`
+    return `file__${uri}`
+  }
+
+  async function openFileInNativeTab(absPath) {
+    const tabId = toNativeFileTabId(absPath)
+    const router = nativeRouter()
+    if (!tabId || typeof router?.navigate !== 'function') return false
+    try {
+      await router.navigate({ search: prev => ({ ...(prev || {}), tab: tabId }) })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function closeDiffDrawer() {
+    state.activeDiffId = ''
+    document.querySelectorAll('[data-agy-supplier-diff-drawer]').forEach(el => el.remove())
+  }
+
+  function openDiffDrawer(diffId) {
+    const payload = state.diffPayloads.get(String(diffId || ''))
+    if (!payload) return false
+    closeDiffDrawer()
+    state.activeDiffId = payload.id
+
+    const drawer = document.createElement('aside')
+    drawer.className = 'agy-supplier-diff-drawer'
+    drawer.setAttribute('data-agy-supplier-diff-drawer', payload.id)
+    drawer.setAttribute('role', 'dialog')
+    drawer.setAttribute('aria-label', `${payload.title || 'Dosya'} fark görünümü`)
+
+    const head = document.createElement('div')
+    head.className = 'agy-supplier-diff-head'
+    const titleWrap = document.createElement('div')
+    titleWrap.className = 'agy-supplier-diff-titlewrap'
+    const titleEl = document.createElement('span')
+    titleEl.className = 'agy-supplier-diff-title'
+    titleEl.textContent = payload.title || payload.targetPath || 'Değişiklik'
+    titleWrap.appendChild(titleEl)
+
+    const countsEl = document.createElement('span')
+    countsEl.className = 'agy-supplier-diff-counts'
+    const addSpan = document.createElement('span')
+    addSpan.className = 'add'
+    addSpan.textContent = `+${payload.addedLines || 0}`
+    const delSpan = document.createElement('span')
+    delSpan.className = 'del'
+    delSpan.textContent = `-${payload.removedLines || 0}`
+    countsEl.append(addSpan, delSpan)
+    titleWrap.appendChild(countsEl)
+
+    const actions = document.createElement('div')
+    actions.className = 'agy-supplier-diff-actions'
+    if (payload.absPath && typeof nativeRouter()?.navigate === 'function') {
+      const openBtn = document.createElement('button')
+      openBtn.type = 'button'
+      openBtn.className = 'agy-supplier-diff-btn'
+      openBtn.setAttribute('data-agy-supplier-diff-open', payload.id)
+      openBtn.textContent = 'Sekmede Aç'
+      actions.appendChild(openBtn)
+    }
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'agy-supplier-diff-btn'
+    closeBtn.setAttribute('data-agy-supplier-diff-close', '1')
+    closeBtn.setAttribute('aria-label', 'Fark panelini kapat')
+    closeBtn.textContent = 'Kapat'
+    actions.appendChild(closeBtn)
+
+    head.append(titleWrap, actions)
+    drawer.appendChild(head)
+
+    if (payload.absPath || payload.targetPath) {
+      const subPath = document.createElement('div')
+      subPath.className = 'agy-supplier-diff-subpath'
+      subPath.textContent = payload.absPath || payload.targetPath
+      subPath.title = payload.absPath || payload.targetPath
+      drawer.appendChild(subPath)
+    }
+
+    const body = document.createElement('div')
+    body.className = 'agy-supplier-diff-body'
+    const hunks = Array.isArray(payload.hunks) ? payload.hunks : []
+    if (hunks.length) {
+      let prevOld = null
+      let prevNew = null
+      for (const h of hunks) {
+        const curOld = typeof h.oldLine === 'number' ? h.oldLine : prevOld
+        const curNew = typeof h.newLine === 'number' ? h.newLine : prevNew
+        if (prevOld !== null && typeof h.oldLine === 'number' && h.oldLine > prevOld + 1 && prevNew !== null && typeof h.newLine === 'number' && h.newLine > prevNew + 1) {
+          const gap = document.createElement('div')
+          gap.className = 'agy-supplier-diff-gap'
+          gap.textContent = '...'
+          body.appendChild(gap)
+        }
+        const row = document.createElement('div')
+        row.className = 'agy-supplier-diff-line'
+        row.setAttribute('data-type', h.type || 'ctx')
+
+        const oldLn = document.createElement('span')
+        oldLn.className = 'agy-supplier-diff-ln'
+        oldLn.textContent = h.oldLine != null ? String(h.oldLine) : ''
+
+        const newLn = document.createElement('span')
+        newLn.className = 'agy-supplier-diff-ln'
+        newLn.textContent = h.newLine != null ? String(h.newLine) : ''
+
+        const sig = document.createElement('span')
+        sig.className = 'agy-supplier-diff-sig'
+        sig.textContent = h.type === 'add' ? '+' : h.type === 'del' ? '-' : ' '
+
+        const code = document.createElement('span')
+        code.textContent = String(h.text ?? '')
+
+        row.append(oldLn, newLn, sig, code)
+        body.appendChild(row)
+        if (curOld != null) prevOld = curOld
+        if (curNew != null) prevNew = curNew
+      }
+    } else {
+      const empty = document.createElement('div')
+      empty.className = 'agy-supplier-diff-empty'
+      empty.textContent = payload.absPath
+        ? 'Bu işlem için satır içi diff kaydı saklanmadı; "Sekmede Aç" ile dosyayı sağda açabilirsin.'
+        : 'Bu işlem için satır içi diff kaydı bulunmuyor.'
+      body.appendChild(empty)
+    }
+
+    drawer.appendChild(body)
+    document.body?.appendChild?.(drawer)
+    return true
+  }
+
   function buildToolRowElement(item) {
     const row = document.createElement('div')
     row.className = 'agy-supplier-tool-item'
@@ -1448,6 +1665,8 @@
     const status = String(item?.status || 'running')
     const isRunning = status === 'running'
     row.setAttribute('data-kind', TOOL_KIND_MAP[name] || 'read')
+    row.setAttribute('data-status', status)
+    row.setAttribute('data-name', name)
     const verbs = TOOL_VERB_MAP[name]
     const verbText = verbs ? (isRunning ? verbs[1] : verbs[0]) : name
 
@@ -1458,41 +1677,112 @@
     verbEl.textContent = verbText
     row.appendChild(verbEl)
 
-    const batchPaths = name === 'read_files' && Array.isArray(item?.args?.files)
-      ? item.args.files.map(f => String(f?.path || '').split(/[\\/]/).pop()).filter(Boolean).slice(0, 3).join(', ')
-      : ''
-    const rawArg = batchPaths || item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || ''
+    const metaFiles = name === 'read_files' && Array.isArray(item?.meta?.files) ? item.meta.files : null
+    const argFiles = name === 'read_files' && Array.isArray(item?.args?.files) ? item.args.files : null
+    if (name === 'read_files' && (metaFiles?.length || argFiles?.length)) {
+      row.setAttribute('data-batch', '1')
+      const batchEl = document.createElement('div')
+      batchEl.className = 'agy-supplier-batch-files'
+      const entries = metaFiles?.length
+        ? metaFiles
+        : argFiles.map(f => {
+            const p = String(f?.path || '')
+            const s = Number(f?.startLine || f?.start_line || 0)
+            const e = Number(f?.endLine || f?.end_line || 0)
+            return {
+              name: p.split(/[\\/]/).pop() || p,
+              path: p,
+              range: s > 0 && e >= s ? `L${s}-${e}` : s > 0 ? `L${s}` : '',
+              ok: true,
+            }
+          })
+      for (const f of entries) {
+        const chip = document.createElement('span')
+        chip.className = 'agy-supplier-batch-file'
+        const nameSpan = document.createElement('span')
+        nameSpan.className = 'agy-supplier-tool-target'
+        const fName = String(f?.name || String(f?.path || '').split(/[\\/]/).pop() || '')
+        nameSpan.textContent = fName
+        if (f?.path) nameSpan.title = String(f.path)
+        const fExt = fName.match(/\.([a-z0-9]{1,5})$/i)
+        if (fExt) nameSpan.setAttribute('data-ext', fExt[1].toLowerCase())
+        chip.appendChild(nameSpan)
+        if (f?.range || f?.ok === false) {
+          const rSpan = document.createElement('span')
+          rSpan.className = 'agy-supplier-tool-meta'
+          rSpan.textContent = f?.range ? `#${f.range}` : 'Hata'
+          chip.appendChild(rSpan)
+        }
+        batchEl.appendChild(chip)
+      }
+      row.appendChild(batchEl)
+      if (item?.summary) {
+        const sumEl = document.createElement('span')
+        sumEl.className = 'agy-supplier-tool-meta'
+        sumEl.textContent = String(item.summary)
+        row.appendChild(sumEl)
+      }
+      return row
+    }
+
+    const rawArg = name === 'search_files'
+      ? (item?.args?.query || item?.args?.pattern || item?.args?.path || '')
+      : name === 'find_files'
+        ? (item?.args?.pattern || item?.args?.path || item?.args?.query || '')
+        : (item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || '')
+    let cleanArg = ''
+    let displayArg = ''
     if (rawArg) {
       const targetEl = document.createElement('span')
       targetEl.className = 'agy-supplier-tool-target'
-      const cleanArg = String(rawArg).trim()
-      const displayArg = (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file')
+      cleanArg = String(rawArg).trim()
+      displayArg = (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file')
         ? cleanArg.split(/[\\/]/).pop() || cleanArg
         : cleanArg.slice(0, 64)
       targetEl.textContent = displayArg
-      targetEl.title = cleanArg
+      targetEl.title = (name === 'search_files' && item?.args?.path)
+        ? `${cleanArg} (${item.args.path})`
+        : cleanArg
       const extMatch = displayArg.match(/\.([a-z0-9]{1,5})$/i)
       if (extMatch) targetEl.setAttribute('data-ext', extMatch[1].toLowerCase())
       row.appendChild(targetEl)
     }
 
     const lineMatch = String(item?.summary || '').match(/\b(L\d+(?:-\d+)?)\b/)
+    const hasDiffMeta = (name === 'edit_file' || name === 'write_file')
+      && item?.meta
+      && (typeof item.meta.addedLines === 'number' || typeof item.meta.removedLines === 'number' || Array.isArray(item.meta.hunks))
     if (name === 'read_file' && lineMatch) {
       const metaEl = document.createElement('span')
       metaEl.className = 'agy-supplier-tool-meta'
       metaEl.textContent = `#${lineMatch[1]}`
       row.appendChild(metaEl)
-    } else if (name === 'edit_file' && item?.meta && (typeof item.meta.addedLines === 'number' || typeof item.meta.removedLines === 'number')) {
-      const diffEl = document.createElement('span')
-      diffEl.className = 'agy-supplier-tool-diff'
+    } else if (hasDiffMeta) {
+      const diffKey = String(item?.id || `${name}:${cleanArg}:${Date.now()}:${state.diffPayloads.size}`)
+      state.diffPayloads.set(diffKey, {
+        id: diffKey,
+        name,
+        title: displayArg || cleanArg || 'Dosya',
+        targetPath: cleanArg,
+        absPath: item.meta.absPath || '',
+        addedLines: Number(item.meta.addedLines || 0),
+        removedLines: Number(item.meta.removedLines || 0),
+        hunks: Array.isArray(item.meta.hunks) ? item.meta.hunks : [],
+        summary: String(item.summary || ''),
+      })
+      const diffBtn = document.createElement('button')
+      diffBtn.type = 'button'
+      diffBtn.className = 'agy-supplier-tool-diff'
+      diffBtn.setAttribute('data-agy-supplier-diff-id', diffKey)
+      diffBtn.title = 'Satır değişikliklerini sağda aç'
       const addSpan = document.createElement('span')
       addSpan.className = 'add'
       addSpan.textContent = `+${item.meta.addedLines || 0}`
       const delSpan = document.createElement('span')
       delSpan.className = 'del'
       delSpan.textContent = `-${item.meta.removedLines || 0}`
-      diffEl.append(addSpan, delSpan)
-      row.appendChild(diffEl)
+      diffBtn.append(addSpan, delSpan)
+      row.appendChild(diffBtn)
     } else if (name === 'run_command' && item?.summary) {
       const exitEl = document.createElement('span')
       exitEl.className = 'agy-supplier-tool-exit'
@@ -1502,7 +1792,9 @@
     } else if (item?.summary) {
       const sumEl = document.createElement('span')
       sumEl.className = 'agy-supplier-tool-meta'
-      sumEl.textContent = String(item.summary)
+      sumEl.textContent = (name === 'search_files' && item?.args?.path)
+        ? `${item.args.path.split(/[\\/]/).pop() || item.args.path} · ${item.summary}`
+        : String(item.summary)
       row.appendChild(sumEl)
     }
     return row
@@ -3118,6 +3410,9 @@
       document.querySelectorAll('[data-agy-supplier-has-floating]').forEach(el => {
         el.removeAttribute('data-agy-supplier-has-floating')
       })
+      closeDiffDrawer()
+      state.diffPayloads.clear()
+      document.documentElement?.removeAttribute?.('data-agy-theme')
       document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
@@ -3236,6 +3531,19 @@
       && !event.defaultPrevented
       && !event.isComposing
       && event.keyCode !== 229
+      && document.querySelector('[data-agy-supplier-diff-drawer]')
+    ) {
+      handledKeyEvents.add(event)
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      closeDiffDrawer()
+      return
+    }
+    if (
+      event.key === 'Escape'
+      && !event.defaultPrevented
+      && !event.isComposing
+      && event.keyCode !== 229
       && !isOpenListbox()
       && !isInlineMessageEdit(event.target)
       && !document.querySelector('[data-testid="model-selector-panel"], [role="dialog"], [role="menu"], [aria-modal="true"]')
@@ -3266,6 +3574,29 @@
   }
 
   function onClick(event) {
+    const diffClose = event.target.closest?.('[data-agy-supplier-diff-close]')
+    if (diffClose) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      closeDiffDrawer()
+      return
+    }
+    const diffOpenTab = event.target.closest?.('[data-agy-supplier-diff-open]')
+    if (diffOpenTab) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const id = diffOpenTab.getAttribute('data-agy-supplier-diff-open')
+      const payload = state.diffPayloads.get(String(id || ''))
+      if (payload?.absPath) void openFileInNativeTab(payload.absPath)
+      return
+    }
+    const diffTrigger = event.target.closest?.('[data-agy-supplier-diff-id]')
+    if (diffTrigger) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      openDiffDrawer(diffTrigger.getAttribute('data-agy-supplier-diff-id'))
+      return
+    }
     const closeStatus = event.target.closest?.('[data-agy-supplier-close-status]')
     if (closeStatus) {
       event.preventDefault()
@@ -3470,6 +3801,7 @@
 
   function tick() {
     css()
+    syncUiTheme()
     ensureBindings()
     ensureSendGuard()
     if (syncConversationChange()) return

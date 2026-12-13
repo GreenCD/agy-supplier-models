@@ -1249,4 +1249,87 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.match(env.doc.querySelector(`[data-agy-supplier-turn="${reqId}"] .agy-supplier-revert-note`).textContent, /geri alındı/)
     env.cleanup()
   })
+
+  it('uses explicit theme contrast tokens, renders read_files per-file line ranges, prioritizes search query, and opens diff drawer on +N -M click', async () => {
+    const env = createHarness()
+    const navigated = []
+    env.composer.__reactFiber$test.memoizedProps.value.navigate = async opts => { navigated.push(opts) }
+
+    assert.equal(env.doc.documentElement.getAttribute('data-agy-theme'), 'light')
+    const cssText = env.doc.querySelector('#agy-supplier-style')?.textContent || ''
+    assert.doesNotMatch(cssText, /prefers-color-scheme:\s*dark/)
+    assert.match(cssText, /:root\[data-agy-theme="dark"\]/)
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('tool ui enhancements')
+    const reqId = env.bridgeCalls[0].requestId
+
+    env.sandbox.__agySupplierHost.toolEvent(reqId, {
+      id: '1_batch',
+      name: 'read_files',
+      args: { files: [{ path: 'scope_grant.py' }, { path: 'models.py' }] },
+      meta: {
+        files: [
+          { name: 'scope_grant.py', path: 'netops/scope_grant.py', range: 'L1-120', ok: true },
+          { name: 'models.py', path: 'netops/models.py', range: 'L20-80', ok: true },
+        ],
+      },
+      status: 'ok',
+      summary: '2/2 dosya',
+    }, 'convA')
+
+    env.sandbox.__agySupplierHost.toolEvent(reqId, {
+      id: '2_search',
+      name: 'search_files',
+      args: { path: 'C:\\SecurityZanteres\\actions\\netops_manager.py', query: 'async def dispatch' },
+      status: 'ok',
+      summary: '4 eşleşme',
+    }, 'convA')
+
+    env.sandbox.__agySupplierHost.toolEvent(reqId, {
+      id: '3_edit',
+      name: 'edit_file',
+      args: { path: 'src/app.py' },
+      meta: {
+        absPath: 'C:\\SecurityZanteres\\src\\app.py',
+        addedLines: 2,
+        removedLines: 1,
+        hunks: [
+          { type: 'ctx', oldLine: 10, newLine: 10, text: 'def run():' },
+          { type: 'del', oldLine: 11, newLine: null, text: '    return False' },
+          { type: 'add', oldLine: null, newLine: 11, text: '    ok = check()' },
+          { type: 'add', oldLine: null, newLine: 12, text: '    return ok' },
+        ],
+      },
+      status: 'ok',
+      summary: '+2 -1',
+    }, 'convA')
+
+    const rows = env.doc.querySelectorAll('.agy-supplier-tool-item')
+    assert.equal(rows.length, 3)
+    assert.match(rows[0].textContent, /scope_grant\.py.*#L1-120.*models\.py.*#L20-80/)
+    assert.equal(rows[1].querySelector('.agy-supplier-tool-target').textContent, 'async def dispatch')
+
+    const diffBtn = rows[2].querySelector('[data-agy-supplier-diff-id]')
+    assert.ok(diffBtn)
+    env.clickEl(diffBtn)
+
+    const drawer = env.doc.querySelector('[data-agy-supplier-diff-drawer]')
+    assert.ok(drawer)
+    assert.match(drawer.textContent, /app\.py/)
+    assert.equal(drawer.querySelectorAll('.agy-supplier-diff-line[data-type="add"]').length, 2)
+    assert.equal(drawer.querySelectorAll('.agy-supplier-diff-line[data-type="del"]').length, 1)
+
+    const openTabBtn = drawer.querySelector('[data-agy-supplier-diff-open]')
+    assert.ok(openTabBtn)
+    env.clickEl(openTabBtn)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(navigated.length, 1)
+    const searchRes = navigated[0].search({})
+    assert.equal(searchRes.tab, 'file__file:///c%3A/SecurityZanteres/src/app.py')
+
+    env.clickEl(drawer.querySelector('[data-agy-supplier-diff-close]'))
+    assert.equal(env.doc.querySelector('[data-agy-supplier-diff-drawer]'), null)
+    env.cleanup()
+  })
 })

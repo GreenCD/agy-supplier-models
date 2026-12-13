@@ -348,10 +348,29 @@ function buildCompactDiff(beforeText, afterText) {
     ...added.slice(0, 12).map(l => `+ ${l}`),
     ...(added.length > 12 ? [`+ ... (${added.length - 12} more lines)`] : []),
   ]
+  const MAX_HUNK_ROWS = 120
+  const hunks = []
+  const ctxStart = Math.max(0, prefix - 3)
+  for (let i = ctxStart; i < prefix && hunks.length < MAX_HUNK_ROWS; i++) {
+    hunks.push({ type: 'ctx', oldLine: i + 1, newLine: i + 1, text: String(before[i] ?? '').slice(0, 240) })
+  }
+  for (let i = 0; i < removed.length && hunks.length < MAX_HUNK_ROWS; i++) {
+    hunks.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: String(removed[i] ?? '').slice(0, 240) })
+  }
+  for (let i = 0; i < added.length && hunks.length < MAX_HUNK_ROWS; i++) {
+    hunks.push({ type: 'add', oldLine: null, newLine: prefix + i + 1, text: String(added[i] ?? '').slice(0, 240) })
+  }
+  const afterTailIdx = after.length - suffix
+  const beforeTailIdx = before.length - suffix
+  const ctxEndCount = Math.min(3, suffix)
+  for (let i = 0; i < ctxEndCount && hunks.length < MAX_HUNK_ROWS; i++) {
+    hunks.push({ type: 'ctx', oldLine: beforeTailIdx + i + 1, newLine: afterTailIdx + i + 1, text: String(after[afterTailIdx + i] ?? '').slice(0, 240) })
+  }
   return {
     addedLines: added.length,
     removedLines: removed.length,
     preview: lines.join('\n').slice(0, MAX_DIFF_PREVIEW_CHARS),
+    hunks,
   }
 }
 
@@ -550,7 +569,7 @@ export function createToolExecutor({
       }
 
       if (name === 'read_file') {
-        const res = readOneFile(args.path, args.startLine, args.endLine, MAX_READ_BYTES)
+        const res = readOneFile(args.path, args.startLine ?? args.start_line, args.endLine ?? args.end_line, MAX_READ_BYTES)
         return { ok: res.ok, output: res.output, summary: res.summary }
       }
 
@@ -560,15 +579,26 @@ export function createToolExecutor({
         let remaining = MAX_READ_BYTES
         let okCount = 0
         const sections = []
+        const fileDetails = []
         for (let idx = 0; idx < items.length; idx++) {
           const item = items[idx] || {}
           const perFileBudget = Math.max(2048, Math.floor(remaining / Math.max(1, items.length - idx)))
           try {
-            const res = readOneFile(item.path, item.startLine, item.endLine, perFileBudget)
+            const res = readOneFile(item.path, item.startLine ?? item.start_line, item.endLine ?? item.end_line, perFileBudget)
             if (res.ok) okCount++
             remaining = Math.max(0, remaining - res.bytes)
             sections.push(`=== [${idx + 1}/${items.length}] ${res.summary} ===\n${res.output}`)
+            const baseName = String(item.path || '?').split(/[\\/]/).pop() || String(item.path || '?')
+            const rngMatch = String(res.summary || '').match(/\b(L\d+(?:-\d+)?)\b/)
+            fileDetails.push({
+              name: baseName,
+              path: String(item.path || ''),
+              range: rngMatch ? rngMatch[1] : (res.ok ? '' : String(res.summary || 'hata')),
+              ok: res.ok,
+            })
           } catch (err) {
+            const baseName = String(item.path || '?').split(/[\\/]/).pop() || '?'
+            fileDetails.push({ name: baseName, path: String(item.path || ''), range: 'hata', ok: false })
             sections.push(`=== [${idx + 1}/${items.length}] ${String(item.path || '?')} ===\nError: ${redact(err?.message || err)}`)
           }
         }
@@ -576,6 +606,7 @@ export function createToolExecutor({
           ok: okCount > 0,
           output: sections.join('\n\n'),
           summary: `${okCount}/${items.length} dosya`,
+          meta: { files: fileDetails },
         }
       }
 
@@ -586,6 +617,7 @@ export function createToolExecutor({
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveTarget(args.path)
         captureSnapshot(absPath, relPath)
+        const prevContent = existsSync(absPath) ? readFileSync(absPath, 'utf8') : null
         const content = String(args.content ?? '')
         const append = Boolean(args.append)
         mkdirSync(path.dirname(absPath), { recursive: true })
@@ -594,6 +626,8 @@ export function createToolExecutor({
         } else {
           writeFileSync(absPath, content, 'utf8')
         }
+        const finalContent = append ? `${prevContent || ''}${content}` : content
+        const diffStats = buildCompactDiff(prevContent, finalContent)
         filesModified.add(relPath)
         unverifiedFiles.add(relPath)
         const lineCount = content ? content.split(/\r?\n/).length : 0
@@ -603,7 +637,14 @@ export function createToolExecutor({
           ok: true,
           output: `${verb} ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes, ${lineCount} lines).`,
           summary: `${summaryVerb}: ${relPath}`,
-          meta: { lines: lineCount, append },
+          meta: {
+            lines: lineCount,
+            append,
+            addedLines: diffStats.addedLines,
+            removedLines: diffStats.removedLines,
+            absPath,
+            hunks: diffStats.hunks,
+          },
         }
       }
 
@@ -647,7 +688,12 @@ export function createToolExecutor({
           ok: true,
           output: `Edited ${relPath} (${ops.length} edit(s), ${totalReplacements} replacement(s)).`,
           summary: `düzenlendi: ${relPath} (+${diffStats.addedLines} -${diffStats.removedLines})`,
-          meta: { addedLines: diffStats.addedLines, removedLines: diffStats.removedLines },
+          meta: {
+            addedLines: diffStats.addedLines,
+            removedLines: diffStats.removedLines,
+            absPath,
+            hunks: diffStats.hunks,
+          },
         }
       }
 
