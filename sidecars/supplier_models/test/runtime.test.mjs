@@ -1004,7 +1004,18 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('ikinci tur')
     assert.equal(micBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true')
     env.panel.remove()
+    const monaco = env.doc.body.appendChild(env.doc.createElement('div'))
+    monaco.className = 'monaco-editor'
+    const monacoInner = monaco.appendChild(env.doc.createElement('div'))
     const keydown = env.listeners.doc.find(l => l.type === 'keydown').fn
+    let editorEscPrevented = false
+    keydown({
+      key: 'Escape', isComposing: false, target: monacoInner,
+      preventDefault: () => { editorEscPrevented = true }, stopImmediatePropagation: () => {},
+    })
+    assert.equal(editorEscPrevented, false)
+    assert.notEqual(env.bridgeCalls.at(-1).type, 'abort')
+
     let escPrevented = false
     keydown({
       key: 'Escape', isComposing: false, target: env.editor,

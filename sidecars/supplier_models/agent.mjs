@@ -250,7 +250,7 @@ export function appendToolRoundToProtocol(protocol, protocolMessages, res, toolR
 }
 
 async function executeLoop(session, {
-  maxTurns = 20,
+  maxTurns = 25,
   timeoutMs = 300_000,
   providers,
   onProgress,
@@ -259,8 +259,8 @@ async function executeLoop(session, {
   sessionsDir = defaultSessionsDir(),
 } = {}) {
   const startedAt = Date.now()
-  const turnLimit = Math.max(1, Math.min(40, Math.floor(Number(maxTurns) || 20)))
-  const deadlineMs = Math.max(5000, Math.min(900_000, Math.floor(Number(timeoutMs) || 300_000)))
+  const turnLimit = Math.max(1, Math.min(80, Math.floor(Number(maxTurns) || 25)))
+  const deadlineMs = Math.max(5000, Math.min(1_800_000, Math.floor(Number(timeoutMs) || 300_000)))
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
   const reasoningParts = []
@@ -380,7 +380,7 @@ export async function runSupplierAgent({
   allowWeb = true,
   reasoning = '',
   system = '',
-  maxTurns = 20,
+  maxTurns = 25,
   timeoutMs = 300_000,
   includeReasoning = false,
   sessionId,
@@ -433,7 +433,7 @@ export async function runSupplierAgent({
 export async function continueSupplierAgent({
   sessionId,
   prompt,
-  maxTurns = 20,
+  maxTurns = 25,
   timeoutMs = 300_000,
   includeReasoning = false,
   providers = loadCatalog(),

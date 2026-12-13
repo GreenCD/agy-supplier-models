@@ -429,4 +429,60 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
+
+  it('supports 400-line default / 800-line max read_file, write_file append, atomic multi-edit edit_file, and closes run_command stdin', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cap-'))
+    const bigLines = Array.from({ length: 850 }, (_, i) => `line_${i + 1}`)
+    fs.writeFileSync(path.join(tmp, 'big.txt'), bigLines.join('\n'), 'utf8')
+    fs.writeFileSync(path.join(tmp, 'multi.txt'), 'alpha\nbeta\ngamma\ndelta\n', 'utf8')
+
+    const exec = createToolExecutor({ cwd: tmp, mode: 'workspace_write', allowCommands: true, auditLog: path.join(tmp, 'audit.jsonl') })
+
+    // 1. Default read_file reads 400 lines in one shot
+    const defRead = await exec.execute('read_file', { path: 'big.txt' })
+    assert.equal(defRead.ok, true)
+    assert.equal(defRead.summary, 'big.txt L1-400')
+    assert.match(defRead.output, /400: line_400/)
+
+    // 2. Explicit range allows up to 800 lines in one call
+    const maxRead = await exec.execute('read_file', { path: 'big.txt', startLine: 1, endLine: 850 })
+    assert.equal(maxRead.ok, true)
+    assert.equal(maxRead.summary, 'big.txt L1-800')
+
+    // 3. write_file append mode
+    const appRes = await exec.execute('write_file', { path: 'multi.txt', content: 'epsilon\n', append: true })
+    assert.equal(appRes.ok, true)
+    assert.equal(fs.readFileSync(path.join(tmp, 'multi.txt'), 'utf8'), 'alpha\nbeta\ngamma\ndelta\nepsilon\n')
+
+    // 4. Atomic multi-edit: fails cleanly without partial mutation if any edit misses
+    const badMulti = await exec.execute('edit_file', {
+      path: 'multi.txt',
+      edits: [
+        { target: 'alpha', replacement: 'ALPHA' },
+        { target: 'MISSING_NEEDLE', replacement: 'NOPE' },
+      ],
+    })
+    assert.equal(badMulti.ok, false)
+    assert.equal(fs.readFileSync(path.join(tmp, 'multi.txt'), 'utf8'), 'alpha\nbeta\ngamma\ndelta\nepsilon\n')
+
+    const goodMulti = await exec.execute('edit_file', {
+      path: 'multi.txt',
+      edits: [
+        { target: 'alpha', replacement: 'ALPHA' },
+        { target: 'gamma', replacement: 'GAMMA' },
+      ],
+    })
+    assert.equal(goodMulti.ok, true)
+    assert.equal(fs.readFileSync(path.join(tmp, 'multi.txt'), 'utf8'), 'ALPHA\nbeta\nGAMMA\ndelta\nepsilon\n')
+
+    // 5. run_command closes stdin immediately so EOF arrives cleanly
+    const eofRes = await exec.execute('run_command', {
+      command: 'node -e "process.stdin.resume(); process.stdin.on(\'end\', () => console.log(\'STDIN_EOF\'))"',
+      timeoutMs: 5000,
+    })
+    assert.equal(eofRes.ok, true)
+    assert.match(eofRes.output, /STDIN_EOF/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })

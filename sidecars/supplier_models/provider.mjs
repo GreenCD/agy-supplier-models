@@ -256,12 +256,12 @@ function bodyFor(provider, messages, system, reasoning = '') {
       instructions: system || undefined,
       input: formatted,
       stream: true,
-      max_output_tokens: provider.maxTokens || 8192,
+      max_output_tokens: provider.maxTokens || 16384,
       ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
     }
   }
   if (provider.protocol === 'anthropic') {
-    const baseMax = provider.maxTokens || 8192
+    const baseMax = provider.maxTokens || 16384
     return {
       model: provider.model,
       system: system || undefined,
@@ -275,7 +275,7 @@ function bodyFor(provider, messages, system, reasoning = '') {
     contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: provider.maxTokens || 16384,
       ...(budget ? { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } } : {}),
     },
   }
@@ -711,7 +711,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       instructions: system || undefined,
       input: Array.isArray(messages) ? messages : [],
       stream,
-      max_output_tokens: provider.maxTokens || 8192,
+      max_output_tokens: provider.maxTokens || 16384,
       ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
       ...(toolDefs.length ? {
         tools: toolDefs.map(t => ({
@@ -724,7 +724,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     }
   }
   if (provider.protocol === 'anthropic') {
-    const baseMax = provider.maxTokens || 8192
+    const baseMax = provider.maxTokens || 16384
     return {
       model: provider.model,
       system: system || undefined,
@@ -749,7 +749,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     contents,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: provider.maxTokens || 16384,
       ...(budget ? { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } } : {}),
     },
     ...(toolDefs.length ? {

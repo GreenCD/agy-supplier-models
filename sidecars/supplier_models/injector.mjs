@@ -152,7 +152,7 @@ function isImagesUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:image|vision|multimodal|image_url|input_image|inlineData|content.*string)|not\s+support(?:ed)?[\s\S]*(?:image|vision|multimodal)|unsupported[\s\S]*(?:image|vision)/i.test(String(errText || ''))
 }
 
-export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
+export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 180_000, keepRecent = 8, maxStaleChars = 800 } = {}) {
   if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
   if (JSON.stringify(protocolMessages).length <= maxTotalChars) return 0
   const slots = []

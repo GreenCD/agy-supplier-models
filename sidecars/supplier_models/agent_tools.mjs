@@ -4,11 +4,13 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { webFetch, webSearch } from './web_tools.mjs'
 
-const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build'])
-const MAX_READ_BYTES = 32 * 1024
-const MAX_SEARCH_FILE_BYTES = 1024 * 1024
-const MAX_CMD_BYTES = 24 * 1024
-const MAX_DIFF_PREVIEW_CHARS = 1200
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.venv', 'venv', '__pycache__', 'target'])
+const MAX_READ_BYTES = 64 * 1024
+const MAX_READ_LINES = 800
+const DEFAULT_READ_LINES = 400
+const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+const MAX_CMD_BYTES = 48 * 1024
+const MAX_DIFF_PREVIEW_CHARS = 2400
 
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
@@ -132,8 +134,8 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           type: 'object',
           properties: {
             path: { type: 'string', description: 'Relative directory path inside workspace (default ".").' },
-            maxDepth: { type: 'integer', description: 'Max recursion depth (1-5, default 2).' },
-            maxEntries: { type: 'integer', description: 'Max entries to return (1-500, default 200).' },
+            maxDepth: { type: 'integer', description: 'Max recursion depth (1-6, default 3).' },
+            maxEntries: { type: 'integer', description: 'Max entries to return (1-1000, default 400).' },
           },
         },
       },
@@ -145,7 +147,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           properties: {
             pattern: { type: 'string', description: 'Filename glob (with * / ?) or case-insensitive substring.' },
             path: { type: 'string', description: 'Relative subdirectory inside workspace (default ".").' },
-            maxResults: { type: 'integer', description: 'Max paths to return (1-200, default 60).' },
+            maxResults: { type: 'integer', description: 'Max paths to return (1-500, default 150).' },
           },
           required: ['pattern'],
         },
@@ -159,20 +161,20 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
             query: { type: 'string', description: 'Search string or regex pattern.' },
             path: { type: 'string', description: 'Relative subdirectory or file path (default ".").' },
             isRegex: { type: 'boolean', description: 'Interpret query as RegExp (default false).' },
-            maxResults: { type: 'integer', description: 'Max matched lines (1-200, default 50).' },
+            maxResults: { type: 'integer', description: 'Max matched lines (1-500, default 120).' },
           },
           required: ['query'],
         },
       },
       {
         name: 'read_file',
-        description: 'Read line-numbered UTF-8 file contents from the workspace.',
+        description: 'Read line-numbered UTF-8 file contents from the workspace (up to 400 lines by default, max 800 lines / 64 KB per call).',
         parameters: {
           type: 'object',
           properties: {
             path: { type: 'string', description: 'Relative file path inside workspace.' },
             startLine: { type: 'integer', description: '1-based start line (default 1).' },
-            endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 199).' },
+            endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 399, max startLine + 799).' },
           },
           required: ['path'],
         },
@@ -183,28 +185,42 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       defs.push(
         {
           name: 'write_file',
-          description: 'Create or overwrite a UTF-8 file inside the workspace.',
+          description: 'Create, overwrite, or append to a UTF-8 file inside the workspace.',
           parameters: {
             type: 'object',
             properties: {
               path: { type: 'string', description: 'Relative file path inside workspace.' },
-              content: { type: 'string', description: 'Full file content to write.' },
+              content: { type: 'string', description: 'Full file content (or chunk when append=true).' },
+              append: { type: 'boolean', description: 'Append content to existing file instead of overwriting (default false).' },
             },
             required: ['path', 'content'],
           },
         },
         {
           name: 'edit_file',
-          description: 'Replace an exact target string in an existing workspace file.',
+          description: 'Replace one exact target string or multiple edits atomically in an existing workspace file.',
           parameters: {
             type: 'object',
             properties: {
               path: { type: 'string', description: 'Relative file path inside workspace.' },
-              target: { type: 'string', description: 'Exact existing text to replace.' },
-              replacement: { type: 'string', description: 'Replacement text.' },
+              target: { type: 'string', description: 'Exact existing text to replace (for single edit).' },
+              replacement: { type: 'string', description: 'Replacement text (for single edit).' },
               replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false).' },
+              edits: {
+                type: 'array',
+                description: 'Multiple { target, replacement, replaceAll? } edits applied atomically in order.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    target: { type: 'string', description: 'Exact existing text to replace.' },
+                    replacement: { type: 'string', description: 'Replacement text.' },
+                    replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false).' },
+                  },
+                  required: ['target', 'replacement'],
+                },
+              },
             },
-            required: ['path', 'target', 'replacement'],
+            required: ['path'],
           },
         },
         {
@@ -221,7 +237,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       )
       if (allowCommands) {
         const shellDesc = process.platform === 'win32'
-          ? 'Run a command on Windows (cwd = workspace root). Runs via cmd.exe by default (dir, type, where, echo, git, node, python, npm) or automatically via powershell.exe when PowerShell cmdlets ($env:, Get-ChildItem, Get-Content, etc.) are detected. Do NOT use bash commands like ls, pwd, cat, grep, or rm -rf.'
+          ? 'Run a command on Windows (cwd = workspace root). Runs via cmd.exe by default (dir, type, where, echo, git, node, python, npm) or automatically via powershell.exe when PowerShell cmdlets ($env:, Get-ChildItem, Get-Content, etc.) are detected. Use search_files instead of findstr /s. Do NOT use bash commands like ls, pwd, cat, grep, or rm -rf.'
           : `Run a POSIX /bin/sh shell command on ${process.platform} (cwd = workspace root).`
         defs.push({
           name: 'run_command',
@@ -230,7 +246,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
             type: 'object',
             properties: {
               command: { type: 'string', description: 'Shell command to execute.' },
-              timeoutMs: { type: 'integer', description: 'Timeout in ms (5000-120000, default 30000).' },
+              timeoutMs: { type: 'integer', description: 'Timeout in ms (5000-300000, default 60000).' },
             },
             required: ['command'],
           },
@@ -258,12 +274,13 @@ function globToRegex(pattern) {
 function execShell(command, cwd, timeout, env) {
   return new Promise(resolve => {
     if (process.platform !== 'win32') {
-      execFile('/bin/sh', ['-c', command], { cwd, timeout, maxBuffer: 1024 * 1024, env }, (error, stdout, stderr) => {
+      const child = execFile('/bin/sh', ['-c', command], { cwd, timeout, maxBuffer: 2 * 1024 * 1024, env }, (error, stdout, stderr) => {
         const code = error
           ? (typeof error.code === 'number' ? error.code : (error.killed ? 'TIMEOUT' : 1))
           : 0
         resolve({ code, stdout: String(stdout || ''), stderr: String(stderr || ''), killed: Boolean(error?.killed) })
       })
+      try { child.stdin?.end?.() } catch {}
       return
     }
     const needsPowerShell = /\b(?:Get|Set|New|Remove|Test|Select|Out|ForEach|Where|ConvertTo|ConvertFrom|Invoke|Start|Stop)-[A-Za-z]+|\$env:|\$PSVersionTable|\|\s*Out-String/i.test(command)
@@ -271,10 +288,10 @@ function execShell(command, cwd, timeout, env) {
     const args = needsPowerShell
       ? ['-NoProfile', '-NonInteractive', '-Command', command]
       : ['/d', '/s', '/c', `"${command}"`]
-    execFile(file, args, {
+    const child = execFile(file, args, {
       cwd,
       timeout,
-      maxBuffer: 1024 * 1024,
+      maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
       windowsVerbatimArguments: !needsPowerShell,
       env,
@@ -284,6 +301,8 @@ function execShell(command, cwd, timeout, env) {
         : 0
       resolve({ code, stdout: String(stdout || ''), stderr: String(stderr || ''), killed: Boolean(error?.killed) })
     })
+    // Close stdin immediately so tools like findstr/sort never hang waiting for EOF on Windows.
+    try { child.stdin?.end?.() } catch {}
   })
 }
 
@@ -370,8 +389,8 @@ export function createToolExecutor({
 
       if (name === 'list_dir') {
         const { absPath, relPath } = resolveTarget(args.path || '.')
-        const maxDepth = clamp(args.maxDepth, 1, 5, 2)
-        const maxEntries = clamp(args.maxEntries, 1, 500, 200)
+        const maxDepth = clamp(args.maxDepth, 1, 6, 3)
+        const maxEntries = clamp(args.maxEntries, 1, 1000, 400)
         const lines = []
         const walk = (dir, prefix, depth) => {
           if (lines.length >= maxEntries) return
@@ -396,7 +415,7 @@ export function createToolExecutor({
         const pattern = String(args.pattern || '').trim()
         if (!pattern) return { ok: false, output: 'Error: pattern boş olamaz', summary: 'Boş desen' }
         const { absPath, relPath } = resolveTarget(args.path || '.')
-        const maxResults = clamp(args.maxResults, 1, 200, 60)
+        const maxResults = clamp(args.maxResults, 1, 500, 150)
         const globRe = globToRegex(pattern)
         const lower = pattern.toLowerCase()
         const hits = []
@@ -428,7 +447,7 @@ export function createToolExecutor({
         const query = String(args.query || '')
         if (!query) return { ok: false, output: 'Error: query boş olamaz', summary: 'Boş sorgu' }
         const { absPath, relPath } = resolveTarget(args.path || '.')
-        const maxResults = clamp(args.maxResults, 1, 200, 50)
+        const maxResults = clamp(args.maxResults, 1, 500, 120)
         const regex = args.isRegex ? new RegExp(query) : null
         const matches = []
         const scanFile = (fileAbs, fileRel) => {
@@ -442,7 +461,7 @@ export function createToolExecutor({
             const line = lines[i]
             const hit = regex ? regex.test(line) : line.includes(query)
             if (hit) {
-              matches.push(`${fileRel}:${i + 1}: ${line.slice(0, 300)}`)
+              matches.push(`${fileRel}:${i + 1}: ${line.slice(0, 400)}`)
               if (matches.length >= maxResults) break
             }
           }
@@ -481,17 +500,22 @@ export function createToolExecutor({
         if (!st.isFile()) return { ok: false, output: `Error: ${relPath} bir klasördür; dosya yerine list_dir kullanın.`, summary: 'Dosya değil' }
         const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
         const start = clamp(args.startLine, 1, Math.max(1, lines.length), 1)
-        const end = clamp(args.endLine, start, lines.length, Math.min(lines.length, start + 199))
+        const maxAllowedEnd = Math.min(lines.length, start + MAX_READ_LINES - 1)
+        const defaultEnd = Math.min(lines.length, start + DEFAULT_READ_LINES - 1)
+        const end = clamp(args.endLine, start, maxAllowedEnd, defaultEnd)
         let out = ''
+        let lastRead = start - 1
         for (let i = start; i <= end; i++) {
           const line = `${i}: ${lines[i - 1]}\n`
           if (out.length + line.length > MAX_READ_BYTES) {
-            out += `... [truncated at ${MAX_READ_BYTES} bytes, read up to line ${i - 1}]\n`
+            out += `... [truncated at ${MAX_READ_BYTES} bytes, read up to line ${i - 1}; use startLine=${i} to continue]\n`
             break
           }
           out += line
+          lastRead = i
         }
-        return { ok: true, output: `File ${relPath} (lines ${start}-${end} of ${lines.length}):\n${out}`, summary: `${relPath} L${start}-${end}` }
+        const effectiveEnd = Math.max(start, lastRead)
+        return { ok: true, output: `File ${relPath} (lines ${start}-${effectiveEnd} of ${lines.length}):\n${out}`, summary: `${relPath} L${start}-${effectiveEnd}` }
       }
 
       if (name === 'write_file') {
@@ -502,10 +526,18 @@ export function createToolExecutor({
         const { absPath, relPath } = resolveTarget(args.path)
         captureSnapshot(absPath, relPath)
         const content = String(args.content ?? '')
+        const append = Boolean(args.append)
         mkdirSync(path.dirname(absPath), { recursive: true })
-        writeFileSync(absPath, content, 'utf8')
+        if (append) {
+          appendFileSync(absPath, content, 'utf8')
+        } else {
+          writeFileSync(absPath, content, 'utf8')
+        }
         filesModified.add(relPath)
-        return { ok: true, output: `Wrote ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes).`, summary: `yazıldı: ${relPath}` }
+        const lineCount = content ? content.split(/\r?\n/).length : 0
+        const verb = append ? 'Appended to' : 'Wrote'
+        const summaryVerb = append ? 'eklendi' : 'yazıldı'
+        return { ok: true, output: `${verb} ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes, ${lineCount} lines).`, summary: `${summaryVerb}: ${relPath}` }
       }
 
       if (name === 'edit_file') {
@@ -514,20 +546,34 @@ export function createToolExecutor({
         }
         if (!args.path) return { ok: false, output: 'Error: path boş olamaz', summary: 'Eksik yol' }
         const { absPath, relPath } = resolveTarget(args.path)
-        const target = String(args.target ?? '')
-        const replacement = String(args.replacement ?? '')
-        if (!target) return { ok: false, output: 'Error: target boş olamaz', summary: 'Boş hedef' }
+        const ops = Array.isArray(args.edits) && args.edits.length
+          ? args.edits.map(e => ({
+            target: String(e?.target ?? ''),
+            replacement: String(e?.replacement ?? ''),
+            replaceAll: Boolean(e?.replaceAll),
+          }))
+          : [{ target: String(args.target ?? ''), replacement: String(args.replacement ?? ''), replaceAll: Boolean(args.replaceAll) }]
+        if (ops.some(op => !op.target)) return { ok: false, output: 'Error: target boş olamaz', summary: 'Boş hedef' }
         captureSnapshot(absPath, relPath)
-        const raw = readFileSync(absPath, 'utf8')
-        const count = raw.split(target).length - 1
-        if (count === 0) return { ok: false, output: `Error: target ${relPath} içinde bulunamadı`, summary: 'Hedef bulunamadı' }
-        if (count > 1 && !args.replaceAll) {
-          return { ok: false, output: `Error: target ${relPath} içinde ${count} kez geçiyor; daha belirgin bağlam verin veya replaceAll: true gönderin`, summary: `Çoklu eşleşme (${count})` }
+        let updated = readFileSync(absPath, 'utf8')
+        let totalReplacements = 0
+        for (let idx = 0; idx < ops.length; idx++) {
+          const op = ops[idx]
+          const count = updated.split(op.target).length - 1
+          if (count === 0) {
+            const label = ops.length > 1 ? ` (edit #${idx + 1})` : ''
+            return { ok: false, output: `Error: target ${relPath} içinde bulunamadı${label}`, summary: 'Hedef bulunamadı' }
+          }
+          if (count > 1 && !op.replaceAll) {
+            const label = ops.length > 1 ? `edit #${idx + 1}: ` : ''
+            return { ok: false, output: `Error: ${label}target ${relPath} içinde ${count} kez geçiyor; daha belirgin bağlam verin veya replaceAll: true gönderin`, summary: `Çoklu eşleşme (${count})` }
+          }
+          updated = op.replaceAll ? updated.split(op.target).join(op.replacement) : updated.replace(op.target, op.replacement)
+          totalReplacements += op.replaceAll ? count : 1
         }
-        const updated = args.replaceAll ? raw.split(target).join(replacement) : raw.replace(target, replacement)
         writeFileSync(absPath, updated, 'utf8')
         filesModified.add(relPath)
-        return { ok: true, output: `Edited ${relPath} (${args.replaceAll ? count : 1} replacement).`, summary: `düzenlendi: ${relPath}` }
+        return { ok: true, output: `Edited ${relPath} (${ops.length} edit(s), ${totalReplacements} replacement(s)).`, summary: `düzenlendi: ${relPath} (${totalReplacements})` }
       }
 
       if (name === 'delete_file') {
@@ -555,7 +601,7 @@ export function createToolExecutor({
           appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: false, reason: policy.reason }, auditLog)
           return { ok: false, output: `Command blocked by safety policy: ${policy.reason}`, summary: 'Güvenlik engeli' }
         }
-        const timeout = clamp(args.timeoutMs, 5000, 120_000, 30_000)
+        const timeout = clamp(args.timeoutMs, 5000, 300_000, 60_000)
         const startedAt = Date.now()
         const res = await execShell(command, rootReal, timeout, buildSafeEnv())
         appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: true, exitCode: res.code, ms: Date.now() - startedAt }, auditLog)

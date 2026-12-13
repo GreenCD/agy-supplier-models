@@ -2838,7 +2838,8 @@
     ) {
       const tag = String(event.target?.tagName || '').toUpperCase()
       const inOtherInput = (tag === 'INPUT' || tag === 'TEXTAREA') && !findComposer(event.target)?.contains(event.target)
-      const activeId = inOtherInput ? '' : activePendingForConversation()
+      const inIdeWidget = Boolean(event.target?.closest?.('.monaco-editor, .xterm, .terminal-wrapper, [role="tooltip"], [data-sonner-toast]'))
+      const activeId = (inOtherInput || inIdeWidget) ? '' : activePendingForConversation()
       if (activeId) {
         handledKeyEvents.add(event)
         event.preventDefault()
