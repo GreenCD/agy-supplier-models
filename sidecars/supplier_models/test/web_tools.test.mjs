@@ -114,5 +114,43 @@ describe('web_tools.mjs SSRF guard, Bing/Wiki search, and HTML readable fetch', 
     })
     assert.equal(fetched.ok, true)
     assert.equal(fetched.text, 'Doc body')
+
+    // Large page returns Document Map, caches for 30m, and supports instant query / startLine follow-ups
+    let networkHits = 0
+    const longBody = [
+      '<h1>Main Guide</h1>',
+      ...Array.from({ length: 40 }, (_, i) => `<p>Intro filler paragraph number ${i} with enough padding text to exceed cap easily.</p>`),
+      '<h2>Chapter Six Secret</h2>',
+      '<p>ANSWER_TOKEN_42 is located inside section six.</p>',
+    ].join('\n')
+    const mockFetch = async () => {
+      networkHits++
+      return {
+        ok: true,
+        status: 200,
+        url: 'https://example.com/long-guide',
+        headers: { get: () => 'text/html; charset=utf-8' },
+        text: async () => `<html><body>${longBody}</body></html>`,
+      }
+    }
+    const first = await webFetch({ url: 'https://example.com/long-guide', maxChars: 700, fetchFn: mockFetch })
+    assert.equal(first.truncated, true)
+    assert.equal(networkHits, 1)
+    assert.match(first.text, /=== Document Map ===/)
+    assert.match(first.text, /Chapter Six Secret/)
+
+    const filtered = await webFetch({ url: 'https://example.com/long-guide', query: 'ANSWER_TOKEN_42', maxChars: 700, fetchFn: mockFetch })
+    assert.equal(filtered.cached, true)
+    assert.equal(networkHits, 1)
+    assert.match(filtered.text, /ANSWER_TOKEN_42/)
+
+    const mapLineMatch = first.text.match(/L(\d+): Chapter Six Secret/)
+    assert.ok(mapLineMatch)
+    const targetLn = Number(mapLineMatch[1])
+    const sliced = await webFetch({ url: 'https://example.com/long-guide', startLine: targetLn, endLine: targetLn + 3, maxChars: 700, fetchFn: mockFetch })
+    assert.equal(sliced.cached, true)
+    assert.equal(networkHits, 1)
+    assert.match(sliced.text, /Chapter Six Secret/)
+    assert.match(sliced.text, /ANSWER_TOKEN_42/)
   })
 })

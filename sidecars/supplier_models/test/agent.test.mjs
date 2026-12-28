@@ -200,7 +200,7 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     fs.writeFileSync(path.join(work, 'a.txt'), 'hello')
 
     const ro = createToolExecutor({ cwd: work, mode: 'read_only', allowCommands: true })
-    assert.deepEqual(ro.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file', 'read_files'])
+    assert.deepEqual(ro.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'batch_search', 'quick_outline', 'read_file', 'read_files'])
     const wDenied = await ro.execute('write_file', { path: 'b.txt', content: 'x' })
     assert.equal(wDenied.ok, false)
     assert.match(wDenied.output, /Permission denied/)
@@ -208,7 +208,7 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.equal(cDenied.ok, false)
 
     const ww = createToolExecutor({ cwd: work, mode: 'workspace_write', allowCommands: false })
-    assert.deepEqual(ww.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file', 'read_files', 'write_file', 'edit_file', 'delete_file'])
+    assert.deepEqual(ww.definitions.map(d => d.name), ['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'batch_search', 'quick_outline', 'read_file', 'read_files', 'write_file', 'edit_file', 'delete_file'])
     assert.equal((await ww.execute('write_file', { path: 'sub/b.txt', content: 'ok' })).ok, true)
     const found = await ww.execute('find_files', { pattern: '*.txt' })
     assert.equal(found.ok, true)
@@ -523,6 +523,28 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     const snaps = exec.getSnapshots()
     assert.ok(snaps.some(s => s.relPath === 'multi.txt' && s.existed && s.beforeContent.includes('alpha')))
     assert.ok(snaps.some(s => s.relPath === 'broken.js' && s.existed === false))
+
+    // 8. quick_outline detects IIFE nested JS functions + Python + Markdown, and batch_search bundles count/files/content queries
+    fs.writeFileSync(path.join(tmp, 'iife.js'), '(() => {\n  function nestedHelper(a) { return a }\n  const arrowFn = async (x) => x\n})();\n', 'utf8')
+    fs.writeFileSync(path.join(tmp, 'mod.py'), 'class Runner:\n    def execute(self):\n        return 1\n', 'utf8')
+    const outline = await exec.execute('quick_outline', { paths: ['iife.js', 'mod.py'] })
+    assert.equal(outline.ok, true)
+    assert.match(outline.output, /L2 \[function\] nestedHelper/)
+    assert.match(outline.output, /L3 \[fn=>\] arrowFn/)
+    assert.match(outline.output, /L1 \[class\] Runner/)
+    assert.match(outline.output, /L2 \[def\] execute/)
+
+    const batch = await exec.execute('batch_search', {
+      queries: [
+        { query: 'nestedHelper', outputMode: 'count' },
+        { query: 'Runner', outputMode: 'files_with_matches' },
+        { query: 'execute', path: 'mod.py' },
+      ],
+    })
+    assert.equal(batch.ok, true)
+    assert.match(batch.output, /1 matches across 1 files/)
+    assert.match(batch.output, /Query 2 \[files\][\s\S]*mod\.py/)
+    assert.match(batch.output, /mod\.py:2:/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

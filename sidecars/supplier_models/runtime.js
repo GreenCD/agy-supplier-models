@@ -46,6 +46,9 @@
     autoScrolling: false,
     diffPayloads: new Map(),
     activeDiffId: '',
+    historyCache: new Map(),
+    domScanTimer: null,
+    composerSyncTimer: null,
   }
 
   const conversationId = () => {
@@ -589,8 +592,14 @@
   }
   function readHistory(key = historyKey()) {
     try {
-      const value = JSON.parse(localStorage.getItem(key) || '[]')
-      return Array.isArray(value) ? value.filter(x => x && typeof x === 'object') : []
+      const raw = localStorage.getItem(key) || '[]'
+      const cached = state.historyCache.get(key)
+      if (cached && cached.raw === raw) return cached.value.map(x => ({ ...x }))
+      const parsed = JSON.parse(raw)
+      const value = Array.isArray(parsed) ? parsed.filter(x => x && typeof x === 'object') : []
+      if (state.historyCache.size > 16) state.historyCache.clear()
+      state.historyCache.set(key, { raw, value })
+      return value.map(x => ({ ...x }))
     } catch { return [] }
   }
   function writeHistory(history, key = historyKey(), { skipBridge = false } = {}) {
@@ -601,9 +610,16 @@
       return { ...rest, imageCount: images.length }
     })
     try {
-      localStorage.setItem(key, JSON.stringify(compact))
+      const raw = JSON.stringify(compact)
+      localStorage.setItem(key, raw)
+      state.historyCache.set(key, { raw, value: compact.filter(x => x && typeof x === 'object') })
     } catch {
-      try { localStorage.setItem(key, JSON.stringify(compact.slice(-20))) } catch {}
+      try {
+        const tail = compact.slice(-20)
+        const rawTail = JSON.stringify(tail)
+        localStorage.setItem(key, rawTail)
+        state.historyCache.set(key, { raw: rawTail, value: tail.filter(x => x && typeof x === 'object') })
+      } catch {}
     }
     if (!skipBridge) {
       syncHistoryToBridge(convIdFromHistoryKey(key), compact)
@@ -1424,6 +1440,8 @@
     list_dir: ['Listelendi', 'Listeleniyor'],
     find_files: ['Bulundu', 'Aranıyor'],
     search_files: ['Arandı', 'Aranıyor'],
+    batch_search: ['Toplu arandı', 'Toplu aranıyor'],
+    quick_outline: ['Özet çıkarıldı', 'Özet çıkarılıyor'],
     run_command: ['Çalıştırıldı', 'Çalıştırılıyor'],
     web_search: ['Web\'de arandı', 'Web\'de aranıyor'],
     web_fetch: ['İndirildi', 'İndiriliyor'],
@@ -1436,6 +1454,8 @@
     list_dir: 'read',
     find_files: 'read',
     search_files: 'read',
+    batch_search: 'read',
+    quick_outline: 'read',
     write_file: 'write',
     edit_file: 'edit',
     delete_file: 'delete',
@@ -1729,7 +1749,11 @@
       ? (item?.args?.query || item?.args?.pattern || item?.args?.path || '')
       : name === 'find_files'
         ? (item?.args?.pattern || item?.args?.path || item?.args?.query || '')
-        : (item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || '')
+        : name === 'batch_search'
+          ? (Array.isArray(item?.args?.queries) ? item.args.queries.map(q => q?.query).filter(Boolean).slice(0, 3).join(', ') : '')
+          : name === 'quick_outline'
+            ? (Array.isArray(item?.args?.paths) ? item.args.paths.map(p => String(p || '').split(/[\\/]/).pop()).filter(Boolean).slice(0, 3).join(', ') : '')
+            : (item?.args?.path || item?.args?.query || item?.args?.url || item?.args?.pattern || item?.args?.command || '')
     let cleanArg = ''
     let displayArg = ''
     if (rawArg) {
@@ -3365,9 +3389,12 @@
     dispose() {
       clearInterval(state.timer)
       if (state.landingTimer) { clearTimeout(state.landingTimer); state.landingTimer = null }
+      if (state.domScanTimer) { clearTimeout(state.domScanTimer); state.domScanTimer = null }
+      if (state.composerSyncTimer) { clearTimeout(state.composerSyncTimer); state.composerSyncTimer = null }
       for (const id of [...state.stopTimers.keys()]) clearRequestTimers(id)
       for (const timer of state.diskSyncTimers.values()) clearTimeout(timer)
       state.diskSyncTimers.clear()
+      state.historyCache.clear()
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('input', onInput, true)
@@ -3770,8 +3797,12 @@
   }
 
   function onInput(event) {
-    if (!state.selected) return
-    if (findComposer(event.target)?.contains?.(event.target)) syncComposerGenerating()
+    if (!state.selected && !activePendingForConversation()) return
+    const target = event?.target
+    if (!target) return
+    if (target.closest?.('[data-testid="agent-input-box"], .surface-composer-card') || findComposer(target)?.contains?.(target)) {
+      scheduleComposerSync(75)
+    }
   }
 
   function onScroll(event) {
@@ -3822,21 +3853,37 @@
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false
   let turnsScheduled = false
-  let composerScheduled = false
   const scheduleTurnsSync = () => {
     if (turnsScheduled) return
     turnsScheduled = true
     setTimeout(() => { turnsScheduled = false; syncTurns() }, 40)
   }
-  const scheduleComposerSync = () => {
-    if (composerScheduled) return
-    composerScheduled = true
-    setTimeout(() => { composerScheduled = false; syncComposerGenerating() }, 30)
+  const scheduleComposerSync = (delayMs = 30) => {
+    if (state.composerSyncTimer) return
+    state.composerSyncTimer = setTimeout(() => {
+      state.composerSyncTimer = null
+      syncComposerGenerating()
+    }, delayMs)
+    state.composerSyncTimer.unref?.()
   }
-  state.observers.push(new MutationObserver(() => {
+  const isEditorOnlyMutation = records => {
+    if (!Array.isArray(records) || !records.length) return false
+    for (const r of records) {
+      const node = r?.target
+      const el = node?.nodeType === 3 ? node.parentElement : node
+      if (!el?.closest?.('[contenteditable="true"], textarea')) return false
+      if (r.addedNodes) {
+        for (const n of r.addedNodes) {
+          if (n?.getAttribute?.('data-agy-ext-root') || n?.querySelector?.('[data-agy-ext-root]')) return false
+        }
+      }
+    }
+    return true
+  }
+  const runDomScan = () => {
     ensureSendGuard()
     syncConversationChange()
-    if (activePendingForConversation() || state.selected) scheduleComposerSync()
+    if (activePendingForConversation() || state.selected) scheduleComposerSync(30)
     const view = document.querySelector('[data-testid="conversation-view"]')
     if (view) {
       const current = conversationId()
@@ -3857,6 +3904,26 @@
       menuScheduled = true
       setTimeout(() => { menuScheduled = false; refreshMenu(true); syncNativeModelMarks() }, 30)
     }
+  }
+  const scheduleDomScan = (delayMs = 80) => {
+    if (state.domScanTimer) return
+    state.domScanTimer = setTimeout(() => {
+      state.domScanTimer = null
+      runDomScan()
+    }, delayMs)
+    state.domScanTimer.unref?.()
+  }
+  state.observers.push(new MutationObserver(records => {
+    if (isEditorOnlyMutation(records)) {
+      if (state.selected || activePendingForConversation()) scheduleComposerSync(75)
+      return
+    }
+    const panel = document.querySelector('[data-testid="model-selector-panel"]')
+    if (panel && !panel.querySelector('[data-agy-supplier-menu]') && !menuScheduled) {
+      menuScheduled = true
+      setTimeout(() => { menuScheduled = false; refreshMenu(true); syncNativeModelMarks() }, 20)
+    }
+    scheduleDomScan(80)
   }))
   state.observers[0].observe(document.documentElement, { childList: true, subtree: true })
   state.timer = setInterval(tick, 1200)

@@ -1332,4 +1332,32 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env.doc.querySelector('[data-agy-supplier-diff-drawer]'), null)
     env.cleanup()
   })
+
+  it('ignores editor-only typing mutations without scanning turns or re-parsing history JSON', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('first prompt')
+    const reqId = env.bridgeCalls[0].requestId
+    env.sandbox.__agySupplierHost.complete(reqId, 'done', 'convA')
+
+    const origGetItem = env.localStorage.getItem.bind(env.localStorage)
+    let historyReads = 0
+    env.localStorage.getItem = key => {
+      if (String(key).startsWith('agySupplierHistory:')) historyReads++
+      return origGetItem(key)
+    }
+
+    const inputFn = env.listeners.doc.find(l => l.type === 'input')?.fn
+    assert.ok(inputFn)
+    for (let i = 0; i < 15; i++) {
+      env.editor.textContent = `typing ${i}`
+      inputFn({ target: env.editor })
+    }
+    assert.equal(historyReads, 0)
+    await new Promise(resolve => setTimeout(resolve, 110))
+    assert.equal(historyReads, 0)
+
+    env.localStorage.getItem = origGetItem
+    env.cleanup()
+  })
 })

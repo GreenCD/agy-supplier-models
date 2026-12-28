@@ -324,7 +324,47 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
   throw new Error(`Web araması sonuç döndürmedi (${errors.join('; ')})`)
 }
 
-export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fetchFn = proxyAwareFetch } = {}) {
+const WEB_FETCH_CACHE = new Map()
+const WEB_FETCH_CACHE_TTL_MS = 30 * 60 * 1000
+const WEB_FETCH_CACHE_MAX = 40
+
+function formatNumberedWebLines(lines, start1, end1, budgetChars) {
+  const s = Math.max(1, Math.min(lines.length || 1, start1))
+  const e = Math.max(s, Math.min(lines.length || 1, end1))
+  let out = ''
+  let last = s - 1
+  for (let i = s; i <= e; i++) {
+    const row = `L${i}: ${lines[i - 1]}\n`
+    if (out.length + row.length > budgetChars && last >= s) break
+    out += row
+    last = i
+  }
+  return { text: out.trimEnd(), start: s, end: Math.max(s, last) }
+}
+
+function buildWebOutline(lines, limitChars) {
+  const items = []
+  let prevBlank = true
+  for (let i = 0; i < lines.length && items.length < 40; i++) {
+    const ln = String(lines[i] || '').trim()
+    if (!ln) { prevBlank = true; continue }
+    const isMdHeading = /^#{1,4}\s+\S/.test(ln)
+    const isShortSection = prevBlank && ln.length >= 4 && ln.length <= 72 && !/[.;,]$/.test(ln) && !/^https?:\/\//i.test(ln)
+    if (isMdHeading || isShortSection) {
+      items.push(`L${i + 1}: ${ln.slice(0, 80)}`)
+    }
+    prevBlank = false
+  }
+  if (!items.length) return ''
+  let out = '=== Document Map ===\n'
+  for (const item of items) {
+    if (out.length + item.length + 1 > limitChars) break
+    out += `${item}\n`
+  }
+  return out.trimEnd()
+}
+
+export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fetchFn = proxyAwareFetch, query = '', startLine = 0, endLine = 0, fresh = false } = {}) {
   const rawUrl = String(url || '').trim()
   if (!rawUrl) throw new Error('url 不能为空')
   let parsed
@@ -340,44 +380,111 @@ export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fet
     throw new Error(`安全策略拦截：禁止抓取内网或本地回环地址 (${parsed.hostname})`)
   }
   const limit = Math.max(500, Math.min(40_000, Math.floor(Number(maxChars) || 16_000)))
-  const res = await fetchFn(parsed.href, {
-    headers: {
-      'user-agent': DEFAULT_UA,
-      'accept-language': 'en-US,en;q=0.9,tr;q=0.8',
-      accept: 'text/html,application/json,text/plain,*/*;q=0.8',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-  const finalUrl = res.url || parsed.href
-  if (res.url) {
-    try {
-      const finalHost = new URL(res.url).hostname
-      if (isBlockedWebHost(finalHost)) {
-        throw new Error(`安全策略拦截：重定向到内网或本地地址 (${finalHost})`)
+  const cacheKey = parsed.href
+  const cachedEntry = !fresh ? WEB_FETCH_CACHE.get(cacheKey) : null
+  const isCacheValid = cachedEntry && cachedEntry.expiresAt > Date.now() && (fetchFn === proxyAwareFetch || cachedEntry.fetchFn === fetchFn)
+
+  let finalUrl, status, contentType, text
+  let cached = false
+  if (isCacheValid) {
+    finalUrl = cachedEntry.finalUrl
+    status = cachedEntry.status
+    contentType = cachedEntry.contentType
+    text = cachedEntry.text
+    cached = true
+  } else {
+    const res = await fetchFn(parsed.href, {
+      headers: {
+        'user-agent': DEFAULT_UA,
+        'accept-language': 'en-US,en;q=0.9,tr;q=0.8',
+        accept: 'text/html,application/json,text/plain,*/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    finalUrl = res.url || parsed.href
+    if (res.url) {
+      try {
+        const finalHost = new URL(res.url).hostname
+        if (isBlockedWebHost(finalHost)) {
+          throw new Error(`安全策略拦截：重定向到内网或本地地址 (${finalHost})`)
+        }
+      } catch (e) {
+        if (String(e?.message || '').includes('安全策略拦截')) throw e
       }
-    } catch (e) {
-      if (String(e?.message || '').includes('安全策略拦截')) throw e
+    }
+    contentType = (res.headers.get('content-type') || '').toLowerCase()
+    const rawText = await res.text()
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 300)}`)
+    }
+    text = rawText
+    if (contentType.includes('html')) {
+      text = htmlToReadableText(rawText)
+    } else if (contentType.includes('json')) {
+      try { text = JSON.stringify(JSON.parse(rawText), null, 2) } catch {}
+    }
+    status = res.status
+    if (WEB_FETCH_CACHE.size >= WEB_FETCH_CACHE_MAX) {
+      const firstKey = WEB_FETCH_CACHE.keys().next().value
+      if (firstKey) WEB_FETCH_CACHE.delete(firstKey)
+    }
+    WEB_FETCH_CACHE.set(cacheKey, { expiresAt: Date.now() + WEB_FETCH_CACHE_TTL_MS, fetchFn, finalUrl, status, contentType, text })
+  }
+
+  const lines = text.split(/\r?\n/)
+  const qStr = String(query || '').trim().toLowerCase()
+  const sLine = Math.floor(Number(startLine) || 0)
+  const eLine = Math.floor(Number(endLine) || 0)
+
+  if (qStr) {
+    const matched = []
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(qStr)) {
+        const ctxStart = Math.max(1, i)
+        const ctxEnd = Math.min(lines.length, i + 4)
+        for (let ln = ctxStart; ln <= ctxEnd; ln++) matched.push(`L${ln}: ${lines[ln - 1]}`)
+        matched.push('---')
+        if (matched.join('\n').length >= limit) break
+      }
+    }
+    const out = matched.length ? matched.join('\n').slice(0, limit) : `No lines matching "${query}" across ${lines.length} lines.`
+    return { ok: true, url: finalUrl, status, contentType, cached, totalLines: lines.length, truncated: out.length >= limit, text: out }
+  }
+
+  if (sLine > 0) {
+    const slice = formatNumberedWebLines(lines, sLine, eLine >= sLine ? eLine : sLine + 140, limit)
+    return {
+      ok: true,
+      url: finalUrl,
+      status,
+      contentType,
+      cached,
+      totalLines: lines.length,
+      truncated: slice.end < lines.length,
+      text: `${slice.text}\n\n[Lines ${slice.start}-${slice.end} of ${lines.length}]`,
     }
   }
-  const contentType = (res.headers.get('content-type') || '').toLowerCase()
-  const rawText = await res.text()
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 300)}`)
-  }
-  let text = rawText
-  if (contentType.includes('html')) {
-    text = htmlToReadableText(rawText)
-  } else if (contentType.includes('json')) {
-    try { text = JSON.stringify(JSON.parse(rawText), null, 2) } catch {}
-  }
+
   const truncated = text.length > limit
+  if (!truncated) {
+    return { ok: true, url: finalUrl, status, contentType, cached, totalLines: lines.length, truncated: false, text }
+  }
+
+  const outline = buildWebOutline(lines, Math.min(3500, Math.floor(limit * 0.3)))
+  const headBudget = outline ? Math.max(400, limit - outline.length - 160) : limit
+  const head = text.slice(0, headBudget).trimEnd()
+  const parts = [head]
+  if (outline) parts.push(outline)
+  parts.push(`... [truncated at ${limit} chars of ${text.length} total (${lines.length} lines); call web_fetch with query="..." or startLine=N, endLine=M for cached instant follow-up]`)
   return {
     ok: true,
     url: finalUrl,
-    status: res.status,
+    status,
     contentType,
-    truncated,
-    text: truncated ? `${text.slice(0, limit)}\n\n... [truncated at ${limit} chars]` : text,
+    cached,
+    totalLines: lines.length,
+    truncated: true,
+    text: parts.join('\n\n'),
   }
 }

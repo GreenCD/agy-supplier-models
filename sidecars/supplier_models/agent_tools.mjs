@@ -112,12 +112,16 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       },
       {
         name: 'web_fetch',
-        description: 'Fetch and extract readable text from a public http/https webpage or JSON endpoint.',
+        description: 'Fetch and extract readable text from a public http/https webpage or JSON endpoint. Large pages return a structural Document Map and cache for 30 min; pass query or startLine/endLine for fast filtered follow-ups.',
         parameters: {
           type: 'object',
           properties: {
             url: { type: 'string', description: 'Public http:// or https:// URL to fetch.' },
             maxChars: { type: 'integer', description: 'Max characters to return (500-40000, default 16000).' },
+            query: { type: 'string', description: 'Optional case-insensitive keyword filter to extract matching sections from the page (uses cached body when available).' },
+            startLine: { type: 'integer', description: 'Optional 1-based start line for reading a specific section from cached/fetched page.' },
+            endLine: { type: 'integer', description: 'Optional 1-based end line.' },
+            fresh: { type: 'boolean', description: 'Bypass 30-min cache and re-fetch live (default false).' },
           },
           required: ['url'],
         },
@@ -164,6 +168,46 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
             maxResults: { type: 'integer', description: 'Max matched lines (1-500, default 120).' },
           },
           required: ['query'],
+        },
+      },
+      {
+        name: 'batch_search',
+        description: 'Run 1-10 text or regex queries in a single tool call to avoid extra turns.',
+        parameters: {
+          type: 'object',
+          properties: {
+            queries: {
+              type: 'array',
+              description: 'Queries to execute ({ query, path?, isRegex?, outputMode?, maxResults? }, max 10).',
+              items: {
+                type: 'object',
+                properties: {
+                  query: { type: 'string', description: 'Search string or regex pattern.' },
+                  path: { type: 'string', description: 'Relative subdirectory or file path (default ".").' },
+                  isRegex: { type: 'boolean', description: 'Interpret query as RegExp (default false).' },
+                  outputMode: { type: 'string', description: '"content" (default), "files_with_matches", or "count".' },
+                  maxResults: { type: 'integer', description: 'Max results per query (1-200, default 40).' },
+                },
+                required: ['query'],
+              },
+            },
+          },
+          required: ['queries'],
+        },
+      },
+      {
+        name: 'quick_outline',
+        description: 'List functions, classes, structs, or headings with line numbers across 1-20 files (including nested IIFE functions) before targeted read_file.',
+        parameters: {
+          type: 'object',
+          properties: {
+            paths: {
+              type: 'array',
+              description: 'Workspace file paths to outline (1-20 items).',
+              items: { type: 'string' },
+            },
+          },
+          required: ['paths'],
         },
       },
       {
@@ -453,11 +497,20 @@ export function createToolExecutor({
 
       if (name === 'web_fetch') {
         if (!canWeb) return { ok: false, output: 'Permission denied: İnternet araçları devre dışı.', summary: 'İzin reddedildi' }
-        const res = await webFetch({ url: args.url, maxChars: args.maxChars, fetchFn })
+        const res = await webFetch({
+          url: args.url,
+          maxChars: args.maxChars,
+          query: args.query,
+          startLine: args.startLine ?? args.start_line,
+          endLine: args.endLine ?? args.end_line,
+          fresh: Boolean(args.fresh),
+          fetchFn,
+        })
+        const cacheTag = res.cached ? ', cached' : ''
         return {
           ok: true,
-          output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}):\n\n${res.text}`,
-          summary: `${res.status} (${res.text.length} krk)`,
+          output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}${cacheTag}, ${res.totalLines || 0} lines):\n\n${res.text}`,
+          summary: `${res.status} (${res.text.length} krk${res.cached ? ', önbellek' : ''})`,
         }
       }
 
@@ -565,6 +618,127 @@ export function createToolExecutor({
           ok: true,
           output: matches.length ? matches.join('\n') : 'No matches found.',
           summary: `${matches.length} eşleşme`,
+        }
+      }
+
+      if (name === 'batch_search') {
+        const rawQueries = Array.isArray(args.queries) ? args.queries.slice(0, 10) : []
+        if (!rawQueries.length) return { ok: false, output: 'Error: queries dizisi boş olamaz', summary: 'Boş sorgu listesi' }
+        const sections = []
+        let totalHits = 0
+        for (let qi = 0; qi < rawQueries.length; qi++) {
+          const qObj = rawQueries[qi] || {}
+          const query = String(qObj.query || '')
+          if (!query) {
+            sections.push(`## Query ${qi + 1}: Error: boş sorgu`)
+            continue
+          }
+          const { absPath, relPath } = resolveTarget(qObj.path || '.')
+          const outputMode = ['files_with_matches', 'count', 'content'].includes(qObj.outputMode) ? qObj.outputMode : 'content'
+          const maxResults = clamp(qObj.maxResults, 1, 200, 40)
+          const regex = qObj.isRegex ? new RegExp(query) : null
+          const hits = []
+          const fileSet = new Set()
+          let matchCount = 0
+          const scanFile = (fileAbs, fileRel) => {
+            if (outputMode === 'content' && hits.length >= maxResults) return
+            if (outputMode === 'files_with_matches' && fileSet.size >= maxResults) return
+            const st = statSync(fileAbs)
+            if (!st.isFile() || st.size > MAX_SEARCH_FILE_BYTES) return
+            const buf = readFileSync(fileAbs)
+            if (buf.includes(0)) return
+            const lines = buf.toString('utf8').split(/\r?\n/)
+            let fileMatched = false
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i]
+              if (regex ? regex.test(line) : line.includes(query)) {
+                matchCount++
+                fileMatched = true
+                if (outputMode === 'content' && hits.length < maxResults) {
+                  hits.push(`${fileRel}:${i + 1}: ${line.slice(0, 300)}`)
+                } else if (outputMode === 'files_with_matches') {
+                  break
+                }
+              }
+            }
+            if (fileMatched) fileSet.add(fileRel)
+          }
+          const walk = (dir, prefix) => {
+            if (outputMode === 'content' && hits.length >= maxResults) return
+            if (outputMode === 'files_with_matches' && fileSet.size >= maxResults) return
+            const st = statSync(dir)
+            if (st.isFile()) { scanFile(dir, relPath); return }
+            for (const ent of readdirSync(dir, { withFileTypes: true })) {
+              if (outputMode === 'content' && hits.length >= maxResults) break
+              if (outputMode === 'files_with_matches' && fileSet.size >= maxResults) break
+              if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue
+              const childAbs = path.join(dir, ent.name)
+              const childRel = prefix === '.' ? ent.name : `${prefix}/${ent.name}`
+              if (ent.isDirectory()) walk(childAbs, childRel)
+              else if (ent.isFile()) scanFile(childAbs, childRel)
+            }
+          }
+          walk(absPath, relPath)
+          totalHits += matchCount
+          if (outputMode === 'count') {
+            sections.push(`## Query ${qi + 1} [count] "${query}" (${relPath}): ${matchCount} matches across ${fileSet.size} files`)
+          } else if (outputMode === 'files_with_matches') {
+            const list = [...fileSet]
+            sections.push(`## Query ${qi + 1} [files] "${query}" (${relPath}):\n${list.length ? list.join('\n') : 'No matches found.'}`)
+          } else {
+            sections.push(`## Query ${qi + 1} "${query}" (${relPath}):\n${hits.length ? hits.join('\n') : 'No matches found.'}`)
+          }
+        }
+        return {
+          ok: true,
+          output: sections.join('\n\n'),
+          summary: `${rawQueries.length} sorgu (${totalHits} eşleşme)`,
+        }
+      }
+
+      if (name === 'quick_outline') {
+        const paths = Array.isArray(args.paths) ? args.paths.slice(0, 20) : []
+        if (!paths.length) return { ok: false, output: 'Error: paths dizisi boş olamaz', summary: 'Boş liste' }
+        const blocks = []
+        let okFiles = 0
+        for (const rawPath of paths) {
+          const { absPath, relPath } = resolveTarget(rawPath)
+          if (!existsSync(absPath) || !statSync(absPath).isFile()) {
+            blocks.push(`## ${relPath}: File not found`)
+            continue
+          }
+          okFiles++
+          const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
+          const ext = path.extname(relPath).toLowerCase()
+          const syms = []
+          for (let i = 0; i < lines.length && syms.length < 180; i++) {
+            const line = lines[i]
+            let m
+            if (ext === '.py') {
+              m = line.match(/^(\s*)(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/)
+              if (m && m[1].length <= 8) syms.push(`L${i + 1} [${m[2].replace(/\s+/g, ' ')}] ${m[3]}`)
+            } else if (ext === '.md' || ext === '.markdown') {
+              m = line.match(/^(#{1,4})\s+(.+?)\s*$/)
+              if (m) syms.push(`L${i + 1} [h${m[1].length}] ${m[2]}`)
+            } else if (ext === '.rs' || ext === '.go') {
+              m = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(fn|func|struct|enum|trait|impl|interface|type)\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/)
+              if (m) syms.push(`L${i + 1} [${m[1]}] ${m[2]}`)
+            } else {
+              m = line.match(/^(\s*)(?:export\s+(?:default\s+)?)?(?:async\s+)?(function\*?|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/)
+                || line.match(/^(\s*)(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/)
+              if (m && m[1].length <= 8) {
+                const kind = m[3] ? m[2] : 'fn=>'
+                const symName = m[3] || m[2]
+                syms.push(`L${i + 1} [${kind}] ${symName}`)
+              }
+            }
+          }
+          blocks.push(`## Outline: ${relPath} (${lines.length} lines)\n${syms.length ? syms.join('\n') : '(no symbols detected)'}`)
+        }
+        return {
+          ok: okFiles > 0,
+          output: blocks.join('\n\n'),
+          summary: `${okFiles}/${paths.length} dosya özeti`,
         }
       }
 
