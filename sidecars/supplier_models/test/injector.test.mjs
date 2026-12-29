@@ -5,7 +5,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, readLocalImageDataUrl } from '../injector.mjs'
+import { loadChatRecord, saveChatHistory } from '../chat_store.mjs'
 import { SIDE_PANEL_HTML } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -84,6 +85,12 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       req.on('end', () => {
         const parsed = JSON.parse(body || '{}')
         const text = parsed.messages?.find(m => m.role === 'user')?.content || ''
+        if (parsed.messages?.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'text' && p.text === 'vision-ok') && m.content.some(p => p.type === 'image_url'))) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"content":"vision:true"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (parsed.messages?.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url'))) {
           res.writeHead(400, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: { message: 'This model does not support image_url / vision input' } }))
@@ -845,5 +852,50 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(fs.readFileSync(path.join(synWork, 'app.js'), 'utf8'), 'const v = "OK_ORIG";\n')
 
     fs.rmSync(synWork, { recursive: true, force: true })
+  })
+
+  it('reads safe file:// local images via readLocalImageDataUrl and persists imageCount / image-only turns in chat_store', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-img-store-'))
+    const pngPath = path.join(tmp, 'shot.png')
+    const txtPath = path.join(tmp, 'note.txt')
+    fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]))
+    fs.writeFileSync(txtPath, 'not an image', 'utf8')
+
+    const dataUrl = readLocalImageDataUrl(`file:///${pngPath.replace(/\\/g, '/')}`)
+    assert.ok(dataUrl.startsWith('data:image/png;base64,'))
+    assert.equal(readLocalImageDataUrl(`file:///${txtPath.replace(/\\/g, '/')}`), '')
+    assert.equal(readLocalImageDataUrl('file:///C:/Users/dev/.ssh/id_rsa.png'), '')
+
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_img_uri_1',
+          conversationId: 'convImgUri1',
+          ref: 'p1::m1',
+          toolsMode: 'off',
+          imageUris: [`file:///${pngPath.replace(/\\/g, '/')}`],
+          messages: [{ role: 'user', content: 'vision-ok' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 60 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_img_uri_1"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_img_uri_1"') && x.expr.includes('vision:true')))
+
+    saveChatHistory('convImgSave', [
+      { id: 't_img_only', prompt: '', imageCount: 2, label: 'p1 / m1', ref: 'p1::m1', at: 1000 },
+      { id: 't_img_text', prompt: 'merhaba', images: ['data:image/png;base64,abc'], label: 'p1 / m1', ref: 'p1::m1', at: 2000 },
+    ], tmp)
+    const loaded = loadChatRecord('convImgSave', tmp)
+    assert.equal(loaded.turns.length, 2)
+    assert.equal(loaded.turns[0].imageCount, 2)
+    assert.equal(loaded.turns[1].imageCount, 1)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
   })
 })

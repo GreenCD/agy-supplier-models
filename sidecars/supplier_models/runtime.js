@@ -831,7 +831,7 @@
       [data-agy-supplier-hide-empty="true"]{display:none!important}
       [data-agy-supplier-thread]{width:min(100%,768px);margin:0 auto;display:flex;flex-direction:column;gap:12px;padding:16px 0 24px;flex-shrink:0}
       .agy-supplier-turn{width:100%;display:flex;flex-direction:column;gap:10px;padding-top:20px;flex-shrink:0}
-      .agy-supplier-user>div:not(.agy-supplier-user-images):not(.agy-supplier-user-actions){max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
+      .agy-supplier-user>div:not(.agy-supplier-user-images):not(.agy-supplier-user-actions):not(.agy-supplier-effort-note){max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
       .agy-supplier-assistant{max-width:min(100%,900px);display:flex;flex-direction:column;gap:7px}
       .agy-supplier-meta{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted-foreground,#71717a);line-height:18px;flex-wrap:wrap}
       .agy-supplier-meta b{color:var(--foreground,inherit);opacity:.75;font-size:11px}
@@ -1848,6 +1848,7 @@
     } else if (turn.imageCount > 0) {
       const tagImg = document.createElement('div')
       tagImg.className = 'agy-supplier-effort-note'
+      tagImg.setAttribute('data-agy-supplier-effort-note', '')
       tagImg.textContent = turn.imageCount > 1 ? `[Görsel] ×${turn.imageCount}` : '[Görsel]'
       user.appendChild(tagImg)
     }
@@ -2709,9 +2710,23 @@
     return ''
   }
 
-  async function extractNativeMediaItems(nativeMedia, images, { allowBlob = true } = {}) {
+  const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i
+
+  async function extractNativeMediaItems(nativeMedia, images, imageUris = [], { allowBlob = true } = {}) {
+    if (imageUris && !Array.isArray(imageUris)) {
+      allowBlob = imageUris.allowBlob ?? true
+      imageUris = []
+    }
     let hasUnsupported = false
     if (!Array.isArray(nativeMedia) || !nativeMedia.length) return hasUnsupported
+    const totalCount = () => images.length + imageUris.length
+    const pushUri = uri => {
+      if (totalCount() < MAX_ATTACH_IMAGES && uri && !imageUris.includes(uri)) {
+        imageUris.push(uri)
+        return true
+      }
+      return false
+    }
     for (const item of nativeMedia) {
       if (!item || typeof item !== 'object') { hasUnsupported = true; continue }
       const mime = String(item.mimeType || item.inlineData?.mimeType || '').toLowerCase()
@@ -2726,17 +2741,19 @@
         : String(item.dataUrl || item.url || item.uri || '').trim()
       if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
         const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
-        if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
+        if (totalCount() < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
         else hasUnsupported = true
       } else if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64OrUrl) {
         const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
         const dataUrl = `data:${normMime};base64,${b64OrUrl}`
-        if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
+        if (totalCount() < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
         else hasUnsupported = true
       } else if (allowBlob && directUrl.startsWith('blob:')) {
-        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(directUrl) : ''
+        const dataUrl = totalCount() < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(directUrl) : ''
         if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
         else hasUnsupported = true
+      } else if (/^file:\/\//i.test(directUrl) && (IMAGE_FILE_EXT_RE.test(directUrl) || /^image\//.test(mime))) {
+        if (!pushUri(directUrl)) hasUnsupported = true
       } else {
         hasUnsupported = true
       }
@@ -2745,14 +2762,17 @@
   }
 
   async function extractComposerAttachments(composer) {
-    if (!composer) return { images: [], hasUnsupported: false }
+    if (!composer) return { images: [], imageUris: [], hasUnsupported: false }
     const images = []
+    const imageUris = []
     let hasUnsupported = false
+    let nativeCount = 0
     try {
       const nativeMedia = nativeInputBox(composer)?.getMediaAttachments?.()
       if (Array.isArray(nativeMedia) && nativeMedia.length) {
-        hasUnsupported = await extractNativeMediaItems(nativeMedia, images, { allowBlob: true })
-        if (images.length || hasUnsupported) return { images, hasUnsupported }
+        nativeCount = nativeMedia.length
+        hasUnsupported = await extractNativeMediaItems(nativeMedia, images, imageUris, { allowBlob: true })
+        if (images.length || imageUris.length || hasUnsupported) return { images, imageUris, hasUnsupported }
       }
     } catch {}
     const imgNodes = [...composer.querySelectorAll('img')]
@@ -2765,33 +2785,40 @@
       if (!src) continue
       if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(src)) {
         const normalizedSrc = src.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
-        if (images.length < MAX_ATTACH_IMAGES && normalizedSrc.length <= 5_600_000) images.push(normalizedSrc)
+        if ((images.length + imageUris.length) < MAX_ATTACH_IMAGES && normalizedSrc.length <= 5_600_000) images.push(normalizedSrc)
         else hasUnsupported = true
       } else if (src.startsWith('blob:')) {
-        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(src) : ''
+        const dataUrl = (images.length + imageUris.length) < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(src) : ''
         if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
+        else hasUnsupported = true
+      } else if (/^file:\/\//i.test(src) && IMAGE_FILE_EXT_RE.test(src)) {
+        if ((images.length + imageUris.length) < MAX_ATTACH_IMAGES && !imageUris.includes(src)) imageUris.push(src)
         else hasUnsupported = true
       } else {
         hasUnsupported = true
       }
     }
-    const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
-      .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
-    for (const chip of chipNodes) {
-      const insideImg = chip.querySelector?.('img')
-      if (!insideImg) hasUnsupported = true
+    if (nativeCount === 0) {
+      const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
+        .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+      for (const chip of chipNodes) {
+        const insideImg = chip.querySelector?.('img')
+        if (!insideImg) hasUnsupported = true
+      }
     }
-    return { images, hasUnsupported }
+    return { images, imageUris, hasUnsupported }
   }
 
-  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [], composer: explicitComposer = null, images: presetImages = null } = {}) {
+  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [], composer: explicitComposer = null, images: presetImages = null, imageUris: presetImageUris = null } = {}) {
     ensureSendGuard()
     const composer = explicitComposer || findComposer()
-    const extracted = Array.isArray(presetImages)
-      ? { images: presetImages, hasUnsupported: false }
-      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], hasUnsupported: false })
+    const extracted = Array.isArray(presetImages) || Array.isArray(presetImageUris)
+      ? { images: Array.isArray(presetImages) ? presetImages : [], imageUris: Array.isArray(presetImageUris) ? presetImageUris : [], hasUnsupported: false }
+      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], imageUris: [], hasUnsupported: false })
     const images = extracted.images
-    if ((!prompt && !images.length) || !selected) return
+    const imageUris = extracted.imageUris || []
+    const totalImages = images.length + imageUris.length
+    if ((!prompt && !totalImages) || !selected) return
     if (state.creating) return
     if (state.pending.size >= 2) {
       showLandingStatus('Devam eden birden fazla sağlayıcı isteği var; lütfen birinin bitmesini bekleyin veya durdurun.', true, { timeoutMs: 4000 })
@@ -2833,7 +2860,7 @@
             if (retryEd && readEditorText(retryEd).trim() && readEditorText(retryEd).trim() === prompt.trim()) clearEditor(retryEd)
           }, 50)
         }
-        if (images.length) clearComposerAttachments(composer)
+        if (totalImages) clearComposerAttachments(composer)
       }
       targetConvId = conversationId()
       if (landing) {
@@ -2882,7 +2909,8 @@
     const turn = {
       id,
       prompt,
-      ...(images.length ? { images } : {}),
+      ...(images.length ? { images, imageCount: images.length } : {}),
+      ...(!images.length && imageUris.length ? { imageCount: imageUris.length } : {}),
       label: selected.label,
       ref: selected.ref,
       effort: reasoning,
@@ -2917,8 +2945,8 @@
       ? `\n\n[Eklenen @ Referansları]\n${activeMentions.map(m => `- ${m.label || '@ref'}: ${m.path}`).join('\n')}`
       : ''
     const contextMessages = await collectContext(`${prompt}${mentionNote}`)
-    if (images.length && !prompt && !mentionNote) {
-      contextMessages.push({ role: 'user', content: '', images })
+    if (totalImages && !prompt && !mentionNote) {
+      contextMessages.push({ role: 'user', content: '', ...(images.length ? { images } : {}) })
     } else if (images.length && contextMessages.length) {
       contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
@@ -2932,6 +2960,7 @@
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
+      ...(imageUris.length ? { imageUris } : {}),
       system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
     }
     try {
@@ -3528,8 +3557,13 @@
       if (state.selected && !state.creating && (hasPrompt || hasMedia) && !isSideOrCommit) {
         if (hasMedia) {
           const collected = []
-          void extractNativeMediaItems(payload.media, collected, { allowBlob: true }).then(() => {
-            void dispatchPrompt(hasPrompt, state.selected, state.reasoning, { clearFromComposer: true, ...(collected.length ? { images: collected } : {}) })
+          const collectedUris = []
+          void extractNativeMediaItems(payload.media, collected, collectedUris, { allowBlob: true }).then(() => {
+            void dispatchPrompt(hasPrompt, state.selected, state.reasoning, {
+              clearFromComposer: true,
+              ...(collected.length ? { images: collected } : {}),
+              ...(collectedUris.length ? { imageUris: collectedUris } : {}),
+            })
           })
         } else {
           void dispatchPrompt(hasPrompt, state.selected, state.reasoning, { clearFromComposer: true })

@@ -27,10 +27,15 @@ function normalizeTurn(raw) {
   if (!raw || typeof raw !== 'object') return null
   const id = String(raw.id || '').trim().slice(0, 80)
   const prompt = String(raw.prompt || '').slice(0, MAX_TURN_CHARS)
-  if (!id || !prompt) return null
+  const imageCountRaw = Number(raw.imageCount)
+  const imageCount = Number.isFinite(imageCountRaw) && imageCountRaw > 0
+    ? Math.min(20, Math.floor(imageCountRaw))
+    : (Array.isArray(raw.images) && raw.images.length ? Math.min(20, raw.images.length) : 0)
+  if (!id || (!prompt && imageCount === 0)) return null
   return {
     id,
     prompt,
+    ...(imageCount > 0 ? { imageCount } : {}),
     label: String(raw.label || '').slice(0, 200),
     ref: String(raw.ref || '').slice(0, 200),
     effort: String(raw.effort || '').slice(0, 32),

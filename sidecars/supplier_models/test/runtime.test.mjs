@@ -1360,4 +1360,27 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.localStorage.getItem = origGetItem
     env.cleanup()
   })
+
+  it('forwards file:// media URIs in imageUris alongside inline Uint8Array attachments', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+    let cleared = false
+    env.composer.__reactFiber$test.memoizedProps.value.inputBoxRef = {
+      current: {
+        getMediaAttachments: () => [
+          { mimeType: 'image/png', payload: { case: 'inlineData', value: pngBytes } },
+          { mimeType: 'image/png', uri: 'file:///C:/Users/dev/shot.png' },
+        ],
+        setMediaAttachments: () => { cleared = true },
+      },
+    }
+    await env.sendText('')
+    const req = env.bridgeCalls.find(c => c.type === 'complete')
+    assert.ok(req)
+    assert.equal(req.images.length, 1)
+    assert.deepEqual(req.imageUris, ['file:///C:/Users/dev/shot.png'])
+    assert.equal(cleared, true)
+    env.cleanup()
+  })
 })

@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
@@ -62,6 +62,45 @@ const RUNTIME = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
 const MAX_PROMPT = 200_000
 const MAX_MESSAGES = 50
 const MAX_CHAT_SYSTEM = 48_000
+const IMAGE_EXT_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
+const SENSITIVE_IMAGE_PATH_RE = /(?:^|[\\/])\.(?:ssh|aws|gnupg|kube|npmrc|netrc)(?:[\\/]|$)|[\\/]plugin_data[\\/]agy-powertools[\\/]/i
+const MAX_LOCAL_IMAGE_BYTES = 4 * 1024 * 1024
+
+export function readLocalImageDataUrl(rawUri) {
+  const raw = String(rawUri || '').trim()
+  if (!raw) return ''
+  let localPath = ''
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const normalized = raw.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+      const u = new URL(normalized)
+      u.hash = ''
+      u.search = ''
+      localPath = fileURLToPath(u)
+    } catch { return '' }
+  } else if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('/')) {
+    localPath = raw
+  } else {
+    return ''
+  }
+  if (!localPath || SENSITIVE_IMAGE_PATH_RE.test(localPath)) return ''
+  const mime = IMAGE_EXT_MIME[extname(localPath).toLowerCase()]
+  if (!mime) return ''
+  try {
+    const st = statSync(localPath)
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_IMAGE_BYTES) return ''
+    const buf = readFileSync(localPath)
+    return `data:${mime};base64,${buf.toString('base64')}`
+  } catch {
+    return ''
+  }
+}
 
 function clampInt(value, min, max, fallback) {
   const num = Number(value)
@@ -453,7 +492,11 @@ export function createSupplierInjector({
     const ref = String(payload.ref || '')
     const resumeTurnId = String(payload.resumeTurnId || '').trim().slice(0, 80)
     const checkpoint = resumeTurnId ? loadTurnCheckpoint(convId, resumeTurnId, chatDir) : null
-    const topImages = cleanImages(payload.images)
+    const rawTopImages = [
+      ...(Array.isArray(payload.images) ? payload.images : []),
+      ...(Array.isArray(payload.imageUris) ? payload.imageUris.slice(0, 4).map(readLocalImageDataUrl).filter(Boolean) : []),
+    ]
+    const topImages = cleanImages(rawTopImages)
     const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
       const imgs = cleanImages(m?.images)
       return {
