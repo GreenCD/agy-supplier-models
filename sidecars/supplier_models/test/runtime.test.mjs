@@ -522,6 +522,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(env.bridgeCalls.length, 2)
     assert.equal(env.bridgeCalls[1].messages.at(-1).content, 'first try')
+    env.sandbox.__agySupplierHost.complete(env.bridgeCalls[1].requestId, 'done2', 'convA')
 
     // Delete first turn
     const delBtn = env.doc.querySelector(`[data-agy-supplier-delete="${req1}"]`)
@@ -753,6 +754,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'selam router')
     assert.ok(lexicalStateSet?.parsed?.includes('"paragraph"'))
     assert.equal(nativeSentCount, 0)
+    env.sandbox.__agySupplierHost.complete(env.bridgeCalls[0].requestId, 'done0', 'uuid-test-1')
 
     // Safety-net guard: direct sendUserCascadeMessage call while supplier selected routes to supplier instead of native
     await rootChild.__reactFiber$test.memoizedProps.value.sendUserCascadeMessage({
@@ -1381,6 +1383,82 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(req.images.length, 1)
     assert.deepEqual(req.imageUris, ['file:///C:/Users/dev/shot.png'])
     assert.equal(cleared, true)
+    env.cleanup()
+  })
+
+  it('locks single agent per conversation, steers active turn live, and updates UI on steerApplied / steerMissed', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    await env.sendText('ilk uzun görev')
+    const completeCalls1 = env.bridgeCalls.filter(c => c.type === 'complete')
+    assert.equal(completeCalls1.length, 1)
+    const req1 = completeCalls1[0].requestId
+    assert.equal(env.doc.querySelectorAll('[data-agy-supplier-turn]').length, 1)
+
+    // Sending a second message while req1 is active MUST steer req1 instead of spawning a second agent
+    await env.sendText('ikinci yönlendirme')
+    assert.equal(env.bridgeCalls.filter(c => c.type === 'complete').length, 1)
+    const steerCalls = env.bridgeCalls.filter(c => c.type === 'steer')
+    assert.equal(steerCalls.length, 1)
+    assert.equal(steerCalls[0].targetRequestId, req1)
+    assert.equal(steerCalls[0].conversationId, 'convA')
+    assert.equal(steerCalls[0].prompt, 'ikinci yönlendirme')
+    assert.equal(env.doc.querySelectorAll('[data-agy-supplier-turn]').length, 1)
+
+    let pills = env.doc.querySelectorAll(`[data-agy-supplier-turn="${req1}"] .agy-supplier-steer-pill`)
+    assert.equal(pills.length, 1)
+    assert.match(pills[0].textContent, /ikinci yönlendirme/)
+    assert.match(pills[0].querySelector('.agy-supplier-steer-tag').textContent, /adım bitince işlenecek/)
+
+    // steerApplied marks the pill as applied in DOM and history without resetting turn body
+    env.sandbox.__agySupplierHost.steerApplied([steerCalls[0].requestId], 'convA', req1)
+    pills = env.doc.querySelectorAll(`[data-agy-supplier-turn="${req1}"] .agy-supplier-steer-pill`)
+    assert.equal(pills.length, 1)
+    assert.match(pills[0].querySelector('.agy-supplier-steer-tag').textContent, /Aktif ajana işlendi/)
+
+    // A queued follow-up whose race fails (steerMissed) removes its pill and dispatches cleanly as a normal turn
+    await env.sendText('son dakika ek')
+    const steerCalls2 = env.bridgeCalls.filter(c => c.type === 'steer')
+    assert.equal(steerCalls2.length, 2)
+    env.sandbox.__agySupplierHost.stopped(req1, 'convA')
+    env.sandbox.__agySupplierHost.steerMissed(steerCalls2[1].requestId, 'convA', req1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    assert.equal(env.doc.querySelectorAll(`[data-agy-supplier-turn="${req1}"] .agy-supplier-steer-pill`).length, 1)
+    assert.equal(env.bridgeCalls.filter(c => c.type === 'complete').length, 2)
+    const fallbackReq = env.bridgeCalls.filter(c => c.type === 'complete')[1]
+    assert.equal(fallbackReq.messages[fallbackReq.messages.length - 1].content, 'son dakika ek')
+    env.cleanup()
+  })
+
+  it('collectContext retains stopped/tool-heavy turns with empty answer and includes turn steers', async () => {
+    const env = createHarness()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    await env.sendText('oyunu tara')
+    const req1 = env.bridgeCalls.find(c => c.type === 'complete').requestId
+    env.sandbox.__agySupplierHost.toolEvent(req1, {
+      id: 't1',
+      name: 'run_command',
+      args: { command: 'dir' },
+      status: 'ok',
+      summary: 'exit 0',
+    }, 'convA')
+    await env.sendText('sadece metadata bak')
+    const steerId = env.bridgeCalls.find(c => c.type === 'steer').requestId
+    env.sandbox.__agySupplierHost.steerApplied([steerId], 'convA', req1)
+    env.sandbox.__agySupplierHost.stopped(req1, 'convA')
+
+    await env.sendText('devam ne durumda')
+    const req2Call = env.bridgeCalls.filter(c => c.type === 'complete')[1]
+    assert.ok(req2Call)
+    const userTurn1Msg = req2Call.messages.find(m => m.role === 'user' && String(m.content).includes('oyunu tara'))
+    const assistantTurn1Msg = req2Call.messages.find(m => m.role === 'assistant' && String(m.content).includes('Önceki tur yarıda kaldı'))
+    assert.ok(userTurn1Msg)
+    assert.match(userTurn1Msg.content, /\[Ara Yönlendirmeler\][\s\S]*sadece metadata bak/)
+    assert.ok(assistantTurn1Msg)
+    assert.match(assistantTurn1Msg.content, /run_command/)
     env.cleanup()
   })
 })

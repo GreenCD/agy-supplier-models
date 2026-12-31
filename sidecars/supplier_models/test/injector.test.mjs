@@ -229,6 +229,21 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           openAbortRes = res
           return
         }
+        if (text === 'steer-mid-tools') {
+          const toolCount = parsed.messages.filter(m => m.role === 'tool').length
+          const hasSteer = parsed.messages.some(m => m.role === 'user' && String(m.content || '').includes('STEER_FOLLOWUP_42'))
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (toolCount === 0) {
+            setTimeout(() => {
+              res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"st_tc1","function":{"name":"read_file","arguments":"{\\"path\\":\\"hello.txt\\"}"}}]}}]}\n\n')
+              res.end('data: [DONE]\n\n')
+            }, 80)
+            return
+          }
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: hasSteer ? 'STEER_SEEN_WITH_TOOL' : 'NO_STEER' } }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         if (text === 'req1') {
           res.write('data: {"choices":[{"delta":{"reasoning_content":"r1"}}]}\n\n')
@@ -293,6 +308,9 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           else if (expr.includes('__agySupplierHost?.heartbeat')) evalLog.push({ kind: 'heartbeat', expr })
           else if (expr.includes('__agySupplierHost?.reverted')) evalLog.push({ kind: 'reverted', expr })
           else if (expr.includes('__agySupplierHost?.hydrate')) evalLog.push({ kind: 'hydrate', expr })
+          else if (expr.includes('__agySupplierHost?.steerAck')) evalLog.push({ kind: 'steerAck', expr })
+          else if (expr.includes('__agySupplierHost?.steerApplied')) evalLog.push({ kind: 'steerApplied', expr })
+          else if (expr.includes('__agySupplierHost?.steerMissed')) evalLog.push({ kind: 'steerMissed', expr })
           wsClient.send({ id: msg.id, result: { result: { value: { ok: true } } } })
           return
         }
@@ -897,5 +915,97 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(loaded.turns[1].imageCount, 1)
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('merges steers cleanly across protocol formats and applies live mid-tool-loop steers without spawning a second turn', async () => {
+    const { appendSteerMessagesToProtocol } = await import('../injector.mjs')
+
+    const anthMsgs = [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'read_file', input: { path: 'a.txt' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'OK' }] },
+    ]
+    appendSteerMessagesToProtocol('anthropic', anthMsgs, '', [{ prompt: 'also check b.txt' }])
+    assert.equal(anthMsgs.length, 3)
+    assert.equal(anthMsgs[2].role, 'user')
+    assert.equal(anthMsgs[2].content[0].type, 'tool_result')
+    assert.ok(anthMsgs[2].content.some(p => p.type === 'text' && p.text.includes('also check b.txt')))
+
+    const gemMsgs = [
+      { role: 'user', parts: [{ text: 'start' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.txt' } } }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { output: 'OK' } } }] },
+    ]
+    appendSteerMessagesToProtocol('gemini', gemMsgs, '', [{ prompt: 'also check b.txt' }])
+    assert.equal(gemMsgs.length, 3)
+    assert.equal(gemMsgs[2].role, 'user')
+    assert.equal(Boolean(gemMsgs[2].parts[0].functionResponse), true)
+    assert.ok(gemMsgs[2].parts.some(p => typeof p.text === 'string' && p.text.includes('also check b.txt')))
+
+    const oaiMsgs = [{ role: 'user', content: 'start' }]
+    appendSteerMessagesToProtocol('openai', oaiMsgs, 'partial ans', [{ prompt: 'steer oai' }])
+    assert.equal(oaiMsgs.length, 3)
+    assert.equal(oaiMsgs[1].role, 'assistant')
+    assert.equal(oaiMsgs[2].role, 'user')
+    assert.ok(oaiMsgs[2].content.includes('steer oai'))
+
+    const steerWork = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-steer-work-'))
+    fs.writeFileSync(path.join(steerWork, 'hello.txt'), 'WORLD\n', 'utf8')
+    evalLog.length = 0
+
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId: 'r_steer_1',
+          conversationId: 'convSteer',
+          cwd: steerWork,
+          ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'steer-mid-tools' }],
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'steer',
+          requestId: 'st_1',
+          targetRequestId: 'r_steer_1',
+          conversationId: 'convSteer',
+          prompt: 'STEER_FOLLOWUP_42',
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 250))
+
+    assert.ok(evalLog.some(x => x.kind === 'steerAck' && x.expr.includes('"st_1"')))
+    assert.ok(evalLog.some(x => x.kind === 'steerApplied' && x.expr.includes('"st_1"')))
+    assert.ok(evalLog.some(x => x.kind === 'complete' && x.expr.includes('STEER_SEEN_WITH_TOOL')))
+    assert.equal(injector.activeRequests(), 0)
+
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'steer',
+          requestId: 'st_miss',
+          targetRequestId: 'r_nonexistent',
+          conversationId: 'convSteer',
+          prompt: 'too late',
+        }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.ok(evalLog.some(x => x.kind === 'steerMissed' && x.expr.includes('"st_miss"')))
+
+    fs.rmSync(steerWork, { recursive: true, force: true })
   })
 })

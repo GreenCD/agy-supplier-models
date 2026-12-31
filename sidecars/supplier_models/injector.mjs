@@ -295,6 +295,56 @@ function appendResumeDirectives(protocol, protocolMessages, partialAnswer, resum
   appendContinuationUserMessage(protocol, protocolMessages, '', resumeNote)
 }
 
+export function appendSteerMessagesToProtocol(protocol, protocolMessages, assistantText, steerItems = []) {
+  const items = Array.isArray(steerItems) ? steerItems.filter(Boolean) : []
+  if (!items.length) return false
+  if (assistantText) {
+    if (protocol === 'gemini') protocolMessages.push({ role: 'model', parts: [{ text: assistantText }] })
+    else protocolMessages.push({ role: 'assistant', content: assistantText })
+  }
+  const combinedPrompt = items.map(s => {
+    const body = String(s?.prompt || '').trim() || '[Görsel]'
+    return `[Kullanıcıdan canlı ara yönlendirme — mevcut görev bağlamını koruyarak bu mesajı da yanıtla ve gerekirse adımını güncelle]:\n${body}`
+  }).join('\n\n')
+  const combinedImages = items.flatMap(s => (Array.isArray(s?.images) ? s.images : [])).slice(0, 4)
+  const formatted = formatProtocolMessages(
+    [{ role: 'user', content: combinedPrompt, ...(combinedImages.length ? { images: combinedImages } : {}) }],
+    protocol,
+  )[0]
+  if (!formatted) return false
+
+  const tail = protocolMessages[protocolMessages.length - 1]
+  if (protocol === 'gemini' && tail?.role === 'user' && Array.isArray(tail.parts) && Array.isArray(formatted.parts)) {
+    tail.parts.push(...formatted.parts)
+    return true
+  }
+  if (protocol === 'anthropic' && tail?.role === 'user') {
+    const newBlocks = Array.isArray(formatted.content) ? formatted.content : [{ type: 'text', text: String(formatted.content || '') }]
+    if (Array.isArray(tail.content)) {
+      tail.content.push(...newBlocks)
+    } else {
+      tail.content = [{ type: 'text', text: String(tail.content || '') }, ...newBlocks]
+    }
+    return true
+  }
+  if ((protocol === 'openai' || protocol === 'openai-responses') && tail?.role === 'user') {
+    if (typeof tail.content === 'string' && typeof formatted.content === 'string') {
+      tail.content = `${tail.content}\n\n${formatted.content}`
+      return true
+    }
+    const prevParts = Array.isArray(tail.content)
+      ? tail.content
+      : [{ type: protocol === 'openai-responses' ? 'input_text' : 'text', text: String(tail.content || '') }]
+    const nextParts = Array.isArray(formatted.content)
+      ? formatted.content
+      : [{ type: protocol === 'openai-responses' ? 'input_text' : 'text', text: String(formatted.content || '') }]
+    tail.content = [...prevParts, ...nextParts]
+    return true
+  }
+  protocolMessages.push(formatted)
+  return true
+}
+
 function buildChatSystem(baseSystem, executor, { agentsRules = '' } = {}) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (agentsRules) {
@@ -428,6 +478,7 @@ export function createSupplierInjector({
     entry.injected = false
     for (const controller of entry.aborts.values()) controller.abort(new Error('Sayfa kapatıldı'))
     entry.aborts.clear()
+    entry.steers?.clear()
     entry.requestMeta?.clear()
     try { entry.cdp.close() } catch {}
     sockets.delete(id)
@@ -485,6 +536,27 @@ export function createSupplierInjector({
     if (payload.type === 'abort') {
       const controller = entry.aborts.get(id)
       if (controller) controller.abort(new Error('Kullanıcı üretimi durdurdu'))
+      return
+    }
+    if (payload.type === 'steer') {
+      const steerId = id
+      const targetId = String(payload.targetRequestId || '').trim()
+      const steerConvId = String(payload.conversationId || '').slice(0, 120)
+      const steerPrompt = String(payload.prompt || '').slice(0, MAX_PROMPT)
+      const rawImgs = [
+        ...(Array.isArray(payload.images) ? payload.images : []),
+        ...(Array.isArray(payload.imageUris) ? payload.imageUris.slice(0, 4).map(readLocalImageDataUrl).filter(Boolean) : []),
+      ]
+      const steerImgs = cleanImages(rawImgs).map(i => i.dataUrl)
+      if (!targetId || !entry.aborts.has(targetId)) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.steerMissed?.(${JSON.stringify(steerId)}, ${JSON.stringify(steerConvId)}, ${JSON.stringify(targetId)}) ?? 0`).catch(() => {})
+        return
+      }
+      if (!steerPrompt && !steerImgs.length) return
+      let q = entry.steers.get(targetId)
+      if (!q) { q = []; entry.steers.set(targetId, q) }
+      q.push({ id: steerId, prompt: steerPrompt, images: steerImgs })
+      await evaluate(entry, `globalThis.__agySupplierHost?.steerAck?.(${JSON.stringify(steerId)}, ${JSON.stringify(steerConvId)}, ${JSON.stringify(targetId)}) ?? 0`).catch(() => {})
       return
     }
     if (payload.type !== 'complete') return
@@ -626,7 +698,21 @@ export function createSupplierInjector({
     }, 10_000)
     heartbeatTimer.unref?.()
     entry.aborts.set(id, controller)
+    entry.steers.set(id, [])
     entry.requestMeta.set(id, { convId })
+
+    const drainPendingSteers = (protocol, targetList, assistantText = '') => {
+      const q = entry.steers.get(id)
+      if (!q || !q.length) return false
+      const drained = q.splice(0, q.length)
+      const applied = appendSteerMessagesToProtocol(protocol, targetList, assistantText, drained)
+      if (applied) {
+        const appliedIds = drained.map(s => s.id).filter(Boolean)
+        if (answer.trim()) pushDelta('\n\n---\n\n')
+        void evaluate(entry, `globalThis.__agySupplierHost?.steerApplied?.(${JSON.stringify(appliedIds)}, ${JSON.stringify(convId)}, ${JSON.stringify(id)}) ?? 0`).catch(() => {})
+      }
+      return applied
+    }
 
     lastRequest = { ...reqState }
 
@@ -691,39 +777,56 @@ export function createSupplierInjector({
         .slice(0, MAX_CHAT_SYSTEM)
 
       if (toolsMode === 'off') {
-        try {
-          await streamCompletion({
-            ref,
-            messages,
-            system: plainSystem,
-            reasoning: String(payload.reasoning || '').slice(0, 16),
-            signal: controller.signal,
-            providers,
-            onDelta: pushDelta,
-            onReasoning: pushReasoning,
-            onUsage: u => trackUsage(u, u?.genMs, answer.length + reasoningFull.length),
-            onConnected,
-            onKeepalive,
-          })
-        } catch (err) {
-          if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
-            pushDelta('> Mevcut model görsel girdiyi desteklemiyor; otomatik olarak salt metin moduna geçildi.\n\n')
+        const plainRef = resolveModelRef(ref, providers)
+        let plainMessages = messages.map(m => ({ ...m }))
+        let plainRound = 0
+        while (!controller.signal.aborted && plainRound < 12) {
+          plainRound += 1
+          let roundAnswer = ''
+          const onPlainDelta = d => {
+            roundAnswer += d
+            pushDelta(d)
+          }
+          try {
             await streamCompletion({
               ref,
-              messages: textOnlyMessages(),
+              messages: plainMessages,
               system: plainSystem,
               reasoning: String(payload.reasoning || '').slice(0, 16),
               signal: controller.signal,
               providers,
-              onDelta: pushDelta,
+              onDelta: onPlainDelta,
               onReasoning: pushReasoning,
               onUsage: u => trackUsage(u, u?.genMs, answer.length + reasoningFull.length),
               onConnected,
               onKeepalive,
             })
-          } else {
+          } catch (err) {
+            if (plainRound === 1 && hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
+              pushDelta('> Mevcut model görsel girdiyi desteklemiyor; otomatik olarak salt metin moduna geçildi.\n\n')
+              plainMessages = textOnlyMessages()
+              plainRound -= 1
+              continue
+            }
             throw err
           }
+          const q = entry.steers.get(id)
+          if (q && q.length && !controller.signal.aborted) {
+            const drained = q.splice(0, q.length)
+            if (roundAnswer) plainMessages.push({ role: 'assistant', content: roundAnswer })
+            for (const s of drained) {
+              plainMessages.push({
+                role: 'user',
+                content: String(s.prompt || '').trim() || '[Görsel]',
+                ...(Array.isArray(s.images) && s.images.length ? { images: s.images } : {}),
+              })
+            }
+            if (answer.trim()) pushDelta('\n\n---\n\n')
+            const appliedIds = drained.map(s => s.id).filter(Boolean)
+            void evaluate(entry, `globalThis.__agySupplierHost?.steerApplied?.(${JSON.stringify(appliedIds)}, ${JSON.stringify(convId)}, ${JSON.stringify(id)}) ?? 0`).catch(() => {})
+            continue
+          }
+          break
         }
       } else {
         let executor = null
@@ -806,6 +909,11 @@ export function createSupplierInjector({
               appendToolRoundToProtocol(provider.protocol, snapshot, activeToolRes, padded)
             }
             compactProtocolToolOutputs(provider.protocol, snapshot, { maxTotalChars: 200_000, keepRecent: 10, maxStaleChars: 800 })
+            const queued = entry.steers.get(id)
+            if (queued && queued.length && includePendingTools) {
+              const drained = queued.splice(0, queued.length)
+              appendSteerMessagesToProtocol(provider.protocol, snapshot, '', drained)
+            }
             saveTurnCheckpoint(convId, id, {
               protocol: provider.protocol,
               ref,
@@ -935,6 +1043,10 @@ export function createSupplierInjector({
                 }
               }
             }
+            if (drainPendingSteers(provider.protocol, protocolMessages, res.text || '')) {
+              saveCheckpointFn()
+              continue
+            }
             endedOnTools = false
             break
           }
@@ -964,6 +1076,7 @@ export function createSupplierInjector({
           appendToolRoundToProtocol(provider.protocol, protocolMessages, res, activeToolResults)
           activeToolRes = null
           activeToolResults = []
+          drainPendingSteers(provider.protocol, protocolMessages, '')
           saveCheckpointFn()
         }
 
@@ -1040,6 +1153,7 @@ export function createSupplierInjector({
       clearTimeout(timeout)
       clearInterval(heartbeatTimer)
       entry.aborts.delete(id)
+      entry.steers.delete(id)
       entry.requestMeta.delete(id)
     }
   }
@@ -1053,6 +1167,7 @@ export function createSupplierInjector({
       cdp,
       injected: false,
       aborts: new Map(),
+      steers: new Map(),
       requestMeta: new Map(),
       lastCatalogRevision: -1,
     }

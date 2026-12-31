@@ -47,6 +47,7 @@ function normalizeTurn(raw) {
     error: raw.error ? String(raw.error).slice(0, 2000) : null,
     stopped: Boolean(raw.stopped),
     ...(Array.isArray(raw.tools) ? { tools: raw.tools.slice(0, 600) } : {}),
+    ...(Array.isArray(raw.steers) && raw.steers.length ? { steers: raw.steers.slice(0, 20) } : {}),
     ...(raw.usage && typeof raw.usage === 'object' ? { usage: raw.usage } : {}),
     ...(Array.isArray(raw.undoFiles) && raw.undoFiles.length ? { undoFiles: raw.undoFiles.slice(0, 60) } : {}),
     ...(raw.reverted ? { reverted: true } : {}),

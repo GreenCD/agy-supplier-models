@@ -47,6 +47,7 @@
     diffPayloads: new Map(),
     activeDiffId: '',
     historyCache: new Map(),
+    pendingSteers: new Map(),
     domScanTimer: null,
     composerSyncTimer: null,
   }
@@ -811,6 +812,11 @@
       .agy-supplier-action.agy-supplier-revert:hover{background:color-mix(in srgb,#d97706 16%,transparent)}
       .agy-supplier-revert-note{font-size:10.5px;color:#475569;padding:0 4px}
       :root[data-agy-theme="dark"] .agy-supplier-revert-note{color:#94a3b8}
+      .agy-supplier-steers{display:flex;flex-direction:column;gap:5px;margin:4px 0 6px}
+      .agy-supplier-steer-pill{align-self:flex-end;max-width:min(86%,740px);border:1px solid rgba(99,102,241,.28);background:rgba(99,102,241,.08);color:var(--foreground,#1e293b);border-radius:10px;padding:6px 10px;font-size:12.5px;line-height:18px;white-space:pre-wrap;word-break:break-word}
+      :root[data-agy-theme="dark"] .agy-supplier-steer-pill{border-color:rgba(129,140,248,.32);background:rgba(129,140,248,.12);color:#e2e8f0}
+      .agy-supplier-steer-tag{display:block;font-size:10.5px;font-weight:600;color:#4f46e5;margin-bottom:2px}
+      :root[data-agy-theme="dark"] .agy-supplier-steer-tag{color:#a5b4fc}
       [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
@@ -2018,7 +2024,8 @@
       del.textContent = 'Sil'
       actions.append(retry, del)
     }
-    assistant.append(meta, ...(details ? [details] : []), ...(toolsEl ? [toolsEl] : []), body, actions)
+    let steersEl = buildSteerListElement(turn.steers)
+    assistant.append(meta, ...(details ? [details] : []), ...(toolsEl ? [toolsEl] : []), ...(steersEl ? [steersEl] : []), body, actions)
     section.append(user, assistant)
     if (live) {
       const thread = findThread()
@@ -2449,10 +2456,43 @@
     sendDiag({ kind: 'clearEditor', ...diagInfo })
   }
 
+  function buildSteerListElement(steers) {
+    if (!Array.isArray(steers) || !steers.length) return null
+    const steersEl = document.createElement('div')
+    steersEl.className = 'agy-supplier-steers'
+    for (const st of steers) {
+      const pill = document.createElement('div')
+      pill.className = 'agy-supplier-steer-pill'
+      const stTag = document.createElement('span')
+      stTag.className = 'agy-supplier-steer-tag'
+      stTag.textContent = st.status === 'applied'
+        ? 'Ara yönlendirme · Aktif ajana işlendi'
+        : 'Ara yönlendirme · Aktif ajana iletildi (adım bitince işlenecek)'
+      const stText = document.createElement('span')
+      stText.textContent = String(st.prompt || '[Görsel]')
+      pill.append(stTag, stText)
+      steersEl.appendChild(pill)
+    }
+    return steersEl
+  }
+
+  function syncTurnSteersDom(targetId, steers) {
+    const turnEl = document.querySelector(`[data-agy-supplier-turn="${safeEscape(targetId)}"]`)
+    if (!turnEl) return
+    const assistant = turnEl.querySelector('.agy-supplier-assistant')
+    const body = turnEl.querySelector('.agy-supplier-body')
+    turnEl.querySelector('.agy-supplier-steers')?.remove()
+    const next = buildSteerListElement(steers)
+    if (next && assistant) {
+      if (body && body.parentElement === assistant) assistant.insertBefore(next, body)
+      else assistant.appendChild(next)
+    }
+  }
+
   async function collectContext(prompt) {
     const native = await nativeDialogMessages()
     const validTurns = readHistory()
-      .filter(t => !t.pending && !t.error && String(t.answer || '').trim())
+      .filter(t => !t.pending && (String(t.answer || '').trim() || (Array.isArray(t.tools) && t.tools.length)))
       .slice(-20)
 
     const buckets = new Map()
@@ -2467,20 +2507,29 @@
       }
     }
 
+    const pushTurnTo = (target, t) => {
+      const steerNotes = Array.isArray(t.steers) && t.steers.length
+        ? `\n\n[Ara Yönlendirmeler]\n${t.steers.map(s => `- ${s.prompt || '[Görsel]'}`).join('\n')}`
+        : ''
+      const uText = `${t.prompt || '[Görsel]'}${steerNotes}`
+      let aText = String(t.answer || '').trim()
+      if (!aText && Array.isArray(t.tools) && t.tools.length) {
+        aText = `[Önceki tur yarıda kaldı${t.error ? `: ${t.error}` : ''}]\nÇalıştırılan araçlar:\n${formatToolResumeSummary(t.tools)}`
+      }
+      if (uText && aText) {
+        target.push({ role: 'user', content: uText })
+        target.push({ role: 'assistant', content: aText })
+      }
+    }
+
     const interleaved = []
     for (let i = 0; i <= native.length; i++) {
       if (buckets.has(i)) {
-        for (const t of buckets.get(i)) {
-          interleaved.push({ role: 'user', content: t.prompt })
-          interleaved.push({ role: 'assistant', content: t.answer })
-        }
+        for (const t of buckets.get(i)) pushTurnTo(interleaved, t)
       }
       if (i < native.length) interleaved.push(native[i])
     }
-    for (const t of tailTurns) {
-      interleaved.push({ role: 'user', content: t.prompt })
-      interleaved.push({ role: 'assistant', content: t.answer })
-    }
+    for (const t of tailTurns) pushTurnTo(interleaved, t)
     interleaved.push({ role: 'user', content: prompt })
 
     const budget = 120000
@@ -2809,7 +2858,7 @@
     return { images, imageUris, hasUnsupported }
   }
 
-  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [], composer: explicitComposer = null, images: presetImages = null, imageUris: presetImageUris = null } = {}) {
+  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, mentions = [], composer: explicitComposer = null, images: presetImages = null, imageUris: presetImageUris = null, isSteerFallback = false } = {}) {
     ensureSendGuard()
     const composer = explicitComposer || findComposer()
     const extracted = Array.isArray(presetImages) || Array.isArray(presetImageUris)
@@ -2820,14 +2869,76 @@
     const totalImages = images.length + imageUris.length
     if ((!prompt && !totalImages) || !selected) return
     if (state.creating) return
+
+    const activeMentions = Array.isArray(mentions) && mentions.length
+      ? mentions
+      : (clearFromComposer ? extractMentionRefs(findEditor(composer)) : [])
+    const currentConv = conversationId()
+    const activeReqId = (!isSteerFallback && hasConversationView()) ? activePendingForConversation(currentConv) : ''
+    if (activeReqId) {
+      const steerId = uid()
+      const mentionNote = activeMentions.length
+        ? `\n\n[Eklenen @ Referansları]\n${activeMentions.map(m => `- ${m.label || '@ref'}: ${m.path}`).join('\n')}`
+        : ''
+      const steerPrompt = `${prompt}${mentionNote}`
+      if (clearFromComposer) {
+        const ed = findEditor(composer) || findEditor()
+        if (ed) clearEditor(ed)
+        if (totalImages) clearComposerAttachments(composer)
+      }
+      state.pendingSteers.set(steerId, {
+        targetId: activeReqId,
+        convId: currentConv,
+        prompt,
+        images,
+        imageUris,
+        mentions: activeMentions,
+        selected,
+        reasoning,
+      })
+      const steerEntry = { id: steerId, prompt: prompt || '[Görsel]', at: Date.now(), status: 'queued' }
+      const live = state.liveTurns.get(activeReqId)
+      if (live) {
+        live.turn.steers = [...(Array.isArray(live.turn.steers) ? live.turn.steers : []), steerEntry]
+      }
+      const hist = readHistory(historyKeyFor(currentConv))
+      const t = hist.find(item => item.id === activeReqId)
+      if (t) {
+        t.steers = [...(Array.isArray(t.steers) ? t.steers : []), steerEntry]
+        writeHistory(hist, historyKeyFor(currentConv))
+      }
+      const turnSteers = live?.turn?.steers || t?.steers || []
+      syncTurnSteersDom(activeReqId, turnSteers)
+      scrollConversationToBottom()
+      touchWatchdog(activeReqId, currentConv)
+      showLandingStatus(
+        extracted.hasUnsupported
+          ? 'Ara mesaj aktif ajana iletildi (not: bazı ekler doğrudan sağlayıcıya iletilemiyor).'
+          : 'Ara mesaj aktif ajana iletildi — mevcut adım bitince kaldığı yerden devam edecek.',
+        false,
+        { timeoutMs: 3500 },
+      )
+      if (ensureBindings()) {
+        try {
+          globalThis.__agySupplierBridge(JSON.stringify({
+            type: 'steer',
+            requestId: steerId,
+            targetRequestId: activeReqId,
+            conversationId: currentConv,
+            prompt: steerPrompt,
+            ...(images.length ? { images } : {}),
+            ...(imageUris.length ? { imageUris } : {}),
+          }))
+        } catch {}
+      }
+      return
+    }
+
     if (state.pending.size >= 2) {
       showLandingStatus('Devam eden birden fazla sağlayıcı isteği var; lütfen birinin bitmesini bekleyin veya durdurun.', true, { timeoutMs: 4000 })
       return
     }
 
-    const activeMentions = Array.isArray(mentions) && mentions.length
-      ? mentions
-      : (clearFromComposer ? extractMentionRefs(findEditor(composer)) : [])
     const hasAttachment = extracted.hasUnsupported
     if (hasAttachment) {
       showLandingStatus('Not: Bazı ekler doğrudan sağlayıcıya iletilemiyor; yalnızca metin ve desteklenen görseller gönderilir.', false, { timeoutMs: 4000 })
@@ -3288,6 +3399,7 @@
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (Array.isArray(live?.turn?.steers) && live.turn.steers.length) patch.steers = live.turn.steers
       if (meta?.usage) patch.usage = meta.usage
       if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
         patch.undoFiles = meta.undoFiles
@@ -3312,6 +3424,7 @@
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (Array.isArray(live?.turn?.steers) && live.turn.steers.length) patch.steers = live.turn.steers
       if (meta?.usage) patch.usage = meta.usage
       if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
         patch.undoFiles = meta.undoFiles
@@ -3335,6 +3448,7 @@
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      if (Array.isArray(live?.turn?.steers) && live.turn.steers.length) patch.steers = live.turn.steers
       if (meta?.usage) patch.usage = meta.usage
       if (Array.isArray(meta?.undoFiles) && meta.undoFiles.length) {
         patch.undoFiles = meta.undoFiles
@@ -3360,6 +3474,61 @@
         showLandingStatus(result?.error || 'Değişiklikler geri alınamadı.', true, { timeoutMs: 4500 })
       }
       return Boolean(result?.ok)
+    },
+    steerAck(steerId, convId, targetId) {
+      const targetConvId = convId || state.requestConversations.get(targetId) || conversationId()
+      touchWatchdog(targetId, targetConvId)
+      return true
+    },
+    steerApplied(steerIds, convId, targetId) {
+      const ids = new Set(Array.isArray(steerIds) ? steerIds : [steerIds])
+      for (const sid of ids) state.pendingSteers.delete(sid)
+      const targetConvId = convId || state.requestConversations.get(targetId) || conversationId()
+      const live = state.liveTurns.get(targetId)
+      if (live && Array.isArray(live.turn.steers)) {
+        live.turn.steers = live.turn.steers.map(s => (ids.has(s.id) ? { ...s, status: 'applied' } : s))
+      }
+      const key = historyKeyFor(targetConvId)
+      const hist = readHistory(key)
+      const t = hist.find(item => item.id === targetId)
+      if (t && Array.isArray(t.steers)) {
+        t.steers = t.steers.map(s => (ids.has(s.id) ? { ...s, status: 'applied' } : s))
+        writeHistory(hist, key)
+        if (targetConvId === conversationId()) {
+          syncTurnSteersDom(targetId, live?.turn?.steers || t.steers)
+        }
+      }
+      touchWatchdog(targetId, targetConvId)
+      return true
+    },
+    steerMissed(steerId, convId, targetId) {
+      const pending = state.pendingSteers.get(steerId)
+      state.pendingSteers.delete(steerId)
+      const targetConvId = convId || pending?.convId || conversationId()
+      const live = state.liveTurns.get(targetId)
+      if (live && Array.isArray(live.turn.steers)) {
+        live.turn.steers = live.turn.steers.filter(s => s.id !== steerId)
+      }
+      const key = historyKeyFor(targetConvId)
+      const hist = readHistory(key)
+      const t = hist.find(item => item.id === targetId)
+      if (t && Array.isArray(t.steers)) {
+        t.steers = t.steers.filter(s => s.id !== steerId)
+        writeHistory(hist, key)
+        if (targetConvId === conversationId()) {
+          syncTurnSteersDom(targetId, live?.turn?.steers || t.steers)
+        }
+      }
+      if (pending && targetConvId === conversationId()) {
+        void dispatchPrompt(pending.prompt, pending.selected, pending.reasoning, {
+          clearFromComposer: false,
+          mentions: pending.mentions || [],
+          images: pending.images || [],
+          imageUris: pending.imageUris || [],
+          isSteerFallback: true,
+        })
+      }
+      return true
     },
     setMixConfig(cfg) {
       saveMixConfigLocal(cfg)
@@ -3424,6 +3593,7 @@
       for (const timer of state.diskSyncTimers.values()) clearTimeout(timer)
       state.diskSyncTimers.clear()
       state.historyCache.clear()
+      state.pendingSteers.clear()
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('input', onInput, true)
@@ -3972,6 +4142,9 @@
     complete: (id, text, convId, trace, meta) => hostApi.complete(id, text, convId, trace, meta),
     error: (id, message, convId, meta) => hostApi.error(id, message, convId, meta),
     reverted: (id, convId, result) => hostApi.reverted(id, convId, result),
+    steerAck: (steerId, convId, targetId) => hostApi.steerAck(steerId, convId, targetId),
+    steerApplied: (steerIds, convId, targetId) => hostApi.steerApplied(steerIds, convId, targetId),
+    steerMissed: (steerId, convId, targetId) => hostApi.steerMissed(steerId, convId, targetId),
     hydrate: (convId, record) => hostApi.hydrate(convId, record),
   }
   state.lastConversationId = conversationId()
